@@ -1,0 +1,1357 @@
+//! The file manager window.
+
+use crate::core::*;
+use crate::shellops::*;
+use crate::launch::open;
+use crate::util::*;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Globalization::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows::Win32::UI::Controls::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const LOADED: u32 = WM_APP + 1;
+const CHANGED: u32 = WM_APP + 2;
+const FOUND: u32 = WM_APP + 3;
+const SELECT_STEM: u32 = WM_APP + 4;
+pub const OP_DONE: u32 = WM_APP + 5;
+
+const BAR: i32 = 50;
+const SIDE: i32 = 210;
+const FOOT: i32 = 26;
+const PLACE: i32 = 32;
+const SEARCH_LIMIT: usize = 10_000;
+const SELECT_FOCUS: LIST_VIEW_ITEM_STATE_FLAGS = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
+const COLUMNS: [(&str, i32); 4] = [("Name", 0), ("Modified", 150), ("Type", 170), ("Size", 90)];
+
+struct Place {
+    name: String,
+    path: PathBuf,
+    icon: HICON,
+    /// Used share of a drive, for the small bar under it.
+    used: Option<f64>,
+}
+
+/// An empty path stands for "This PC", the list of drives.
+struct Loaded {
+    id: u64,
+    path: PathBuf,
+    result: Result<Vec<Entry>, String>,
+}
+struct Found {
+    id: u64,
+    items: Vec<Entry>,
+    done: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Spot {
+    Back,
+    Forward,
+    Up,
+    Place(usize),
+}
+
+struct Files {
+    hwnd: HWND,
+    list: HWND,
+    address: HWND,
+    filter: HWND,
+    font: Cell<HFONT>,
+    small: Cell<HFONT>,
+    path: RefCell<PathBuf>,
+    back: RefCell<Vec<PathBuf>>,
+    forward: RefCell<Vec<PathBuf>>,
+    items: RefCell<Vec<Entry>>,
+    view: RefCell<Vec<usize>>,
+    sort: Cell<(SortKey, bool)>,
+    show_hidden: Cell<bool>,
+    /// Showing results of a search below this folder instead of the folder itself.
+    searching: Cell<bool>,
+    busy: Cell<bool>,
+    note: RefCell<String>,
+    places: RefCell<Vec<Place>>,
+    hover: Cell<Option<Spot>>,
+    newest: Arc<AtomicU64>,
+    /// Names to select, and whether to start renaming, once the folder has loaded.
+    select_next: RefCell<Vec<String>>,
+    rename_next: Cell<bool>,
+    images: RefCell<HashMap<String, i32>>,
+    ops: Cell<usize>,
+    closing: Cell<bool>,
+    dragging: Cell<bool>,
+    menu: RefCell<Option<IContextMenu3>>,
+}
+
+thread_local!(static F: OnceCell<Files> = const { OnceCell::new() });
+fn with<R: Default>(f: impl FnOnce(&Files) -> R) -> R {
+    F.with(|x| x.get().map(f).unwrap_or_default())
+}
+
+pub fn run(start: Option<PathBuf>) {
+    unsafe {
+        _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES,
+        });
+        dark_menus();
+        register(w!("ExplorerRustFiles"), Some(proc), WNDCLASS_STYLES(0));
+        let Ok(h) = CreateWindowExW(
+            WINDOW_EX_STYLE(0), w!("ExplorerRustFiles"), w!("Files"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            CW_USEDEFAULT, CW_USEDEFAULT, 1040, 660, None, None, Some(hinst()), None,
+        ) else {
+            return;
+        };
+        dark_frame(h);
+        let child = |class: PCWSTR, style: u32| {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0), class, None, WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(style),
+                0, 0, 10, 10, Some(h), None, Some(hinst()), None,
+            )
+            .unwrap_or_default()
+        };
+        let list = child(
+            w!("SysListView32"),
+            LVS_REPORT | LVS_OWNERDATA | LVS_SHAREIMAGELISTS | LVS_EDITLABELS | LVS_SHOWSELALWAYS,
+        );
+        let address = child(w!("EDIT"), ES_AUTOHSCROLL as u32);
+        let filter = child(w!("EDIT"), ES_AUTOHSCROLL as u32);
+        send(filter, EM_SETCUEBANNER, 1, w!("Filter, Enter for subfolders").0 as isize);
+        send(
+            list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0,
+            (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP) as isize,
+        );
+        _ = SetWindowTheme(list, w!("DarkMode_Explorer"), None);
+        _ = SetWindowTheme(HWND(send(list, LVM_GETHEADER, 0, 0) as *mut _), w!("DarkMode_ItemsView"), None);
+        for m in [LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR] {
+            send(list, m, 0, BG.0 as isize);
+        }
+        send(list, LVM_SETTEXTCOLOR, 0, TEXT.0 as isize);
+        let mut info = SHFILEINFOW::default();
+        let images = SHGetFileInfoW(
+            w!("folder"), FILE_ATTRIBUTE_DIRECTORY, Some(&mut info), size_of::<SHFILEINFOW>() as u32,
+            SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX | SHGFI_SMALLICON,
+        );
+        send(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, images as isize);
+        for (i, (name, _)) in COLUMNS.iter().enumerate() {
+            let mut t = w(name);
+            let c = LVCOLUMNW {
+                mask: LVCF_TEXT | LVCF_WIDTH | LVCF_FMT, cx: 100, pszText: windows::core::PWSTR(t.0.as_mut_ptr()),
+                fmt: if i == 3 { LVCFMT_RIGHT } else { LVCFMT_LEFT }, ..Default::default()
+            };
+            send(list, LVM_INSERTCOLUMNW, i, &c as *const _ as isize);
+        }
+        _ = SetWindowSubclass(list, Some(list_proc), 1, 0);
+        DragAcceptFiles(list, true);
+
+        F.with(|f| {
+            _ = f.set(Files {
+                hwnd: h, list, address, filter, font: Default::default(), small: Default::default(),
+                path: Default::default(), back: Default::default(), forward: Default::default(),
+                items: Default::default(), view: Default::default(), sort: Cell::new((SortKey::Name, false)),
+                show_hidden: Cell::new(false), searching: Cell::new(false), busy: Cell::new(false),
+                note: Default::default(), places: Default::default(), hover: Cell::new(None),
+                newest: Arc::new(AtomicU64::new(0)), select_next: Default::default(), rename_next: Cell::new(false),
+                images: Default::default(), ops: Cell::new(0), closing: Cell::new(false), dragging: Cell::new(false),
+                menu: Default::default(),
+            });
+        });
+        place_window(h);
+        with(set_fonts);
+        with(load_places);
+        layout();
+
+        let start = start.or_else(|| known_folder(&FOLDERID_Profile)).unwrap_or_default();
+        // Given a file, show its folder with the file selected.
+        if start.is_file() {
+            with(|f| *f.select_next.borrow_mut() = vec![file_name(&start)]);
+            go(start.parent().map(Path::to_path_buf).unwrap_or_default());
+        } else if start.is_dir() || start.as_os_str().is_empty() {
+            go(start);
+        } else {
+            go(PathBuf::new());
+            say(format!("Can't find {}", start.display()));
+        }
+        _ = ShowWindow(h, SW_SHOW);
+        _ = SetForegroundWindow(h);
+        _ = SetFocus(Some(list));
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            let handled = match msg.message {
+                WM_KEYDOWN | WM_SYSKEYDOWN => key(VIRTUAL_KEY(msg.wParam.0 as u16)),
+                WM_XBUTTONDOWN => {
+                    step(msg.wParam.0 >> 16 == 1);
+                    true
+                }
+                // Enter and Esc would only make the text boxes beep.
+                WM_CHAR => matches!(msg.wParam.0, 10 | 13 | 27) && with(|f| msg.hwnd == f.address || msg.hwnd == f.filter),
+                _ => false,
+            };
+            if !handled {
+                _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
+/// Sizes a new window for its monitor and keeps it clear of taskbars.
+fn place_window(h: HWND) {
+    unsafe {
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi);
+        let (a, mut r) = (mi.rcWork, RECT::default());
+        _ = GetWindowRect(h, &mut r);
+        let (cx, cy) = (scale(h, 1040).min(a.right - a.left), scale(h, 660).min(a.bottom - a.top));
+        let (x, y) = (r.left.clamp(a.left, a.right - cx), r.top.clamp(a.top, a.bottom - cy));
+        _ = SetWindowPos(h, None, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+fn send(h: HWND, m: u32, wp: usize, lp: isize) -> isize {
+    unsafe { SendMessageW(h, m, Some(WPARAM(wp)), Some(LPARAM(lp))).0 }
+}
+fn file_name(p: &Path) -> String {
+    p.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+fn set_text(h: HWND, s: &str) {
+    unsafe { _ = SetWindowTextW(h, w(s).p()) };
+}
+fn current() -> PathBuf {
+    with(|f| f.path.borrow().clone())
+}
+fn at_drives() -> bool {
+    with(|f| f.path.borrow().as_os_str().is_empty())
+}
+fn say(s: impl Into<String>) {
+    with(|f| {
+        *f.note.borrow_mut() = s.into();
+        redraw(f.hwnd);
+    });
+}
+
+fn set_fonts(f: &Files) {
+    unsafe {
+        for (slot, px) in [(&f.font, 13), (&f.small, 12)] {
+            let old = slot.replace(make_font(f.hwnd, px, 400));
+            if !old.is_invalid() {
+                _ = DeleteObject(old.into());
+            }
+        }
+    }
+    for c in [f.list, f.address, f.filter] {
+        send(c, WM_SETFONT, f.font.get().0 as usize, 1);
+    }
+}
+
+fn load_places(f: &Files) {
+    let mut v = Vec::new();
+    for id in [
+        &FOLDERID_Profile, &FOLDERID_Desktop, &FOLDERID_Documents, &FOLDERID_Downloads, &FOLDERID_Pictures,
+        &FOLDERID_Music, &FOLDERID_Videos,
+    ] {
+        if let Some(path) = known_folder(id) {
+            let name = shell_info(&path, true, true).name;
+            v.push(Place { name: if name.is_empty() { file_name(&path) } else { name }, icon: real_icon(&path), path, used: None });
+        }
+    }
+    v.push(Place { name: "This PC".into(), path: PathBuf::new(), icon: HICON::default(), used: None });
+    for (path, kind) in drives() {
+        let letter = path.display().to_string().trim_end_matches('\\').to_string();
+        // Only local disks are asked for details; a missing network drive would hang the window.
+        let fixed = kind == 3;
+        let name = if fixed { shell_info(&path, true, true).name } else { String::new() };
+        let name = if !name.is_empty() { name } else if kind == 4 { format!("Network ({letter})") } else { format!("Drive ({letter})") };
+        let (mut total, mut free) = (0u64, 0u64);
+        let known = fixed && unsafe { GetDiskFreeSpaceExW(w(&path).p(), None, Some(&mut total), Some(&mut free)) }.is_ok();
+        let used = (known && total > 0).then(|| 1.0 - free as f64 / total as f64);
+        v.push(Place { name, icon: if fixed { real_icon(&path) } else { HICON::default() }, path, used });
+    }
+    for old in f.places.replace(v) {
+        unsafe { _ = DestroyIcon(old.icon) };
+    }
+    redraw(f.hwnd);
+}
+
+fn real_icon(p: &Path) -> HICON {
+    let mut i = SHFILEINFOW::default();
+    unsafe {
+        SHGetFileInfoW(w(p).p(), Default::default(), Some(&mut i), size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_SMALLICON)
+    };
+    i.hIcon
+}
+
+// ---- Navigation and loading ----
+
+/// Opens a folder and remembers where we were.
+fn go(to: PathBuf) {
+    with(|f| {
+        let from = f.path.borrow().clone();
+        if from != to && f.newest.load(Relaxed) > 0 {
+            f.back.borrow_mut().push(from);
+            f.forward.borrow_mut().clear();
+        }
+    });
+    show(to);
+}
+
+fn step(back: bool) {
+    let to = with(|f| {
+        let (a, b) = if back { (&f.back, &f.forward) } else { (&f.forward, &f.back) };
+        let to = a.borrow_mut().pop()?;
+        b.borrow_mut().push(f.path.borrow().clone());
+        Some(to)
+    });
+    if let Some(to) = to {
+        let from = current();
+        if from.parent() == Some(&to) {
+            with(|f| *f.select_next.borrow_mut() = vec![file_name(&from)]);
+        }
+        show(to);
+    }
+}
+
+fn up() {
+    if at_drives() {
+        return;
+    }
+    let from = current();
+    with(|f| *f.select_next.borrow_mut() = vec![file_name(&from)]);
+    go(from.parent().map(Path::to_path_buf).unwrap_or_default());
+}
+
+fn show(to: PathBuf) {
+    with(|f| {
+        *f.path.borrow_mut() = to.clone();
+        f.note.borrow_mut().clear();
+        f.items.borrow_mut().clear();
+        f.view.borrow_mut().clear();
+        f.searching.set(false);
+        send(f.list, LVM_SETITEMCOUNT, 0, 0);
+        set_text(f.filter, "");
+        let (address, title) = if to.as_os_str().is_empty() {
+            ("This PC".to_string(), "This PC".to_string())
+        } else {
+            let name = file_name(&to);
+            let full = to.display().to_string();
+            (full.clone(), if name.is_empty() { full } else { name })
+        };
+        set_text(f.address, &address);
+        set_text(f.hwnd, &title);
+    });
+    reload();
+}
+
+/// Reads the current folder in the background, then watches it for changes.
+fn reload() {
+    with(|f| {
+        f.searching.set(false);
+        f.busy.set(true);
+        let id = f.newest.fetch_add(1, Relaxed) + 1;
+        let (path, hidden, newest, h) = (f.path.borrow().clone(), f.show_hidden.get(), f.newest.clone(), raw(f.hwnd));
+        std::thread::spawn(move || {
+            let _com = Com::new();
+            // Start watching before reading, so nothing slips in between.
+            let watch = if path.as_os_str().is_empty() {
+                None
+            } else {
+                unsafe {
+                    FindFirstChangeNotificationW(
+                        w(&path).p(), false,
+                        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE
+                            | FILE_NOTIFY_CHANGE_LAST_WRITE,
+                    )
+                    .ok()
+                }
+            };
+            let result = if path.as_os_str().is_empty() { Ok(drive_entries()) } else { read_folder(&path, hidden) };
+            post(h, LOADED, Loaded { id, path, result });
+            let Some(watch) = watch else { return };
+            unsafe {
+                while newest.load(Relaxed) == id {
+                    if WaitForSingleObject(watch, 400) == WAIT_OBJECT_0 {
+                        // Changes tend to come in bursts.
+                        std::thread::sleep(Duration::from_millis(500));
+                        _ = PostMessageW(Some(hwnd(h)), CHANGED, WPARAM(id as usize), LPARAM(0));
+                        break;
+                    }
+                }
+                _ = FindCloseChangeNotification(watch);
+            }
+        });
+        redraw(f.hwnd);
+    });
+}
+
+fn post<T>(h: isize, m: u32, v: T) {
+    let p = Box::into_raw(Box::new(v));
+    unsafe {
+        if PostMessageW(Some(hwnd(h)), m, WPARAM(0), LPARAM(p as isize)).is_err() {
+            drop(Box::from_raw(p));
+        }
+    }
+}
+
+fn drive_entries() -> Vec<Entry> {
+    drives()
+        .into_iter()
+        .map(|(path, _)| {
+            let i = shell_info(&path, true, true);
+            let mut size = 0;
+            unsafe { _ = GetDiskFreeSpaceExW(w(&path).p(), None, Some(&mut size), None) };
+            let name = if i.name.is_empty() { path.display().to_string() } else { i.name };
+            Entry { name, path, is_dir: true, hidden: false, size, modified: 0, kind: i.kind }
+        })
+        .collect()
+}
+
+fn extension(p: &Path) -> String {
+    p.extension().unwrap_or_default().to_string_lossy().to_lowercase()
+}
+
+/// Turns a directory entry into a list row. The kind text is looked up once per extension.
+fn entry(e: &std::fs::DirEntry, name: String, kinds: &mut HashMap<String, String>) -> Option<Entry> {
+    use std::os::windows::fs::MetadataExt;
+    let m = e.metadata().ok()?;
+    let path = e.path();
+    // A link to a folder should open like a folder.
+    let is_dir = m.is_dir() || (m.file_type().is_symlink() && path.is_dir());
+    let key = if is_dir { "/".into() } else { extension(&path) };
+    let kind = kinds.entry(key).or_insert_with(|| shell_info(&path, is_dir, false).kind).clone();
+    Some(Entry {
+        name, is_dir, kind, path,
+        hidden: m.file_attributes() & FILE_ATTRIBUTE_HIDDEN.0 != 0,
+        size: if is_dir { 0 } else { m.len() },
+        modified: m.last_write_time(),
+    })
+}
+
+fn read_folder(path: &Path, hidden: bool) -> Result<Vec<Entry>, String> {
+    let mut kinds = HashMap::new();
+    let dir = std::fs::read_dir(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::PermissionDenied => "You don't have permission to open this folder.".to_string(),
+        std::io::ErrorKind::NotFound => "This folder no longer exists.".to_string(),
+        _ => format!("Can't open this folder: {e}"),
+    })?;
+    Ok(dir
+        .flatten()
+        .filter_map(|e| entry(&e, e.file_name().to_string_lossy().into_owned(), &mut kinds))
+        .filter(|e| hidden || !e.hidden)
+        .collect())
+}
+
+fn loaded(l: Loaded) {
+    // Redrawing the list under someone who is typing a new name would throw their text away.
+    let stale = with(|f| l.id != f.newest.load(Relaxed) || l.path != *f.path.borrow()) || renaming();
+    if stale {
+        return;
+    }
+    let mut keep = selected_names();
+    let keep_was_empty = keep.is_empty();
+    let mut rename = false;
+    with(|f| {
+        f.busy.set(false);
+        let next = f.select_next.take();
+        rename = f.rename_next.take();
+        if !next.is_empty() {
+            keep = next;
+        }
+        let mut items = match l.result {
+            Ok(v) => v,
+            Err(e) => {
+                *f.note.borrow_mut() = e;
+                Vec::new()
+            }
+        };
+        let (k, d) = f.sort.get();
+        sort_entries(&mut items, k, d);
+        *f.items.borrow_mut() = items;
+    });
+    apply_filter();
+    select_names(&keep, rename || keep_was_empty);
+    if rename {
+        rename_selected();
+    }
+}
+
+fn apply_filter() {
+    with(|f| {
+        let q = if f.searching.get() { String::new() } else { fold(window_text(f.filter).trim()) };
+        let view: Vec<usize> = f
+            .items
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| q.is_empty() || fold(&e.name).contains(&q))
+            .map(|(i, _)| i)
+            .collect();
+        let n = view.len();
+        *f.view.borrow_mut() = view;
+        send(f.list, LVM_SETITEMCOUNT, n, LVSICF_NOSCROLL as isize);
+        unsafe { _ = InvalidateRect(Some(f.list), None, false) };
+        redraw(f.hwnd);
+    });
+}
+
+fn resort(key: SortKey) {
+    let keep = selected_names();
+    with(|f| {
+        let (k, d) = f.sort.get();
+        let descending = if k == key { !d } else { false };
+        f.sort.set((key, descending));
+        sort_entries(&mut f.items.borrow_mut(), key, descending);
+        redraw(HWND(send(f.list, LVM_GETHEADER, 0, 0) as *mut _));
+    });
+    apply_filter();
+    select_names(&keep, false);
+}
+
+/// Looks for the filter text in every folder below this one.
+fn search_below() {
+    with(|f| {
+        let q = fold(window_text(f.filter).trim());
+        if q.is_empty() {
+            return;
+        }
+        f.items.borrow_mut().clear();
+        f.view.borrow_mut().clear();
+        f.note.borrow_mut().clear();
+        f.searching.set(true);
+        f.busy.set(true);
+        send(f.list, LVM_SETITEMCOUNT, 0, 0);
+        let id = f.newest.fetch_add(1, Relaxed) + 1;
+        let (path, hidden, newest, h) = (f.path.borrow().clone(), f.show_hidden.get(), f.newest.clone(), raw(f.hwnd));
+        std::thread::spawn(move || {
+            let _com = Com::new();
+            let words: Vec<&str> = q.split_whitespace().collect();
+            let mut stack = if path.as_os_str().is_empty() {
+                drives().into_iter().filter(|d| d.1 == 3).map(|d| d.0).collect()
+            } else {
+                vec![path.clone()]
+            };
+            let (mut kinds, mut items, mut total, mut last) = (HashMap::new(), Vec::new(), 0, Instant::now());
+            'walk: while let Some(dir) = stack.pop() {
+                for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                    if newest.load(Relaxed) != id {
+                        return;
+                    }
+                    let Ok(t) = e.file_type() else { continue };
+                    let p = e.path();
+                    // file_type() reports links as links, so this never follows one.
+                    if t.is_dir() {
+                        stack.push(p.clone());
+                    }
+                    if score(&words, &fold(&e.file_name().to_string_lossy())).is_some() {
+                        let shown = p.strip_prefix(&path).unwrap_or(&p).display().to_string();
+                        if let Some(e) = entry(&e, shown, &mut kinds).filter(|e| hidden || !e.hidden) {
+                            items.push(e);
+                            total += 1;
+                        }
+                    }
+                    if total >= SEARCH_LIMIT {
+                        break 'walk;
+                    }
+                }
+                if last.elapsed() > Duration::from_millis(250) && !items.is_empty() {
+                    post(h, FOUND, Found { id, items: std::mem::take(&mut items), done: false });
+                    last = Instant::now();
+                }
+            }
+            post(h, FOUND, Found { id, items, done: true });
+        });
+        redraw(f.hwnd);
+    });
+}
+
+fn found(r: Found) {
+    let fresh = with(|f| {
+        if r.id != f.newest.load(Relaxed) {
+            return false;
+        }
+        f.items.borrow_mut().extend(r.items);
+        if r.done {
+            f.busy.set(false);
+            if f.items.borrow().len() >= SEARCH_LIMIT {
+                *f.note.borrow_mut() = format!("Showing the first {SEARCH_LIMIT}");
+            }
+        }
+        true
+    });
+    if fresh {
+        apply_filter();
+    }
+}
+
+// ---- Selection ----
+
+fn selected() -> Vec<Entry> {
+    with(|f| {
+        let (items, view) = (f.items.borrow(), f.view.borrow());
+        let mut out = Vec::new();
+        let mut i = -1isize;
+        loop {
+            i = send(f.list, LVM_GETNEXTITEM, i as usize, LVNI_SELECTED as isize);
+            if i < 0 {
+                return out;
+            }
+            if let Some(e) = view.get(i as usize).and_then(|&i| items.get(i)) {
+                out.push(e.clone());
+            }
+        }
+    })
+}
+fn selected_names() -> Vec<String> {
+    selected().into_iter().map(|e| e.name).collect()
+}
+
+fn set_state(list: HWND, i: usize, state: LIST_VIEW_ITEM_STATE_FLAGS) {
+    let it = LVITEMW { state, stateMask: SELECT_FOCUS, ..Default::default() };
+    send(list, LVM_SETITEMSTATE, i, &it as *const _ as isize);
+}
+
+fn select_names(names: &[String], scroll: bool) {
+    let names: std::collections::HashSet<&String> = names.iter().collect();
+    let (list, rows) = with(|f| {
+        let items = f.items.borrow();
+        let rows: Vec<usize> =
+            f.view.borrow().iter().enumerate().filter(|(_, &i)| names.contains(&items[i].name)).map(|(r, _)| r).collect();
+        (raw(f.list), rows)
+    });
+    let list = hwnd(list);
+    set_state(list, usize::MAX, LIST_VIEW_ITEM_STATE_FLAGS(0));
+    for (n, r) in rows.iter().enumerate() {
+        set_state(list, *r, if n == 0 { SELECT_FOCUS } else { LVIS_SELECTED });
+    }
+    if let (Some(r), true) = (rows.first(), scroll) {
+        send(list, LVM_ENSUREVISIBLE, *r, 0);
+    }
+}
+
+fn renaming() -> bool {
+    with(|f| send(f.list, LVM_GETEDITCONTROL, 0, 0) != 0)
+}
+fn rename_selected() {
+    let list = with(|f| raw(f.list));
+    let i = send(hwnd(list), LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
+    if i >= 0 && !at_drives() {
+        unsafe { _ = SetFocus(Some(hwnd(list))) };
+        send(hwnd(list), LVM_EDITLABELW, i as usize, 0);
+    }
+}
+
+// ---- Commands ----
+
+fn open_entry(e: &Entry) {
+    if e.is_dir {
+        go(e.path.clone());
+    } else {
+        open(&e.path, "", e.path.parent());
+    }
+}
+
+fn open_address() {
+    let typed = with(|f| window_text(f.address));
+    let typed = typed.trim().trim_matches('"');
+    if typed.is_empty() || typed.eq_ignore_ascii_case("this pc") {
+        return go(PathBuf::new());
+    }
+    let mut p = PathBuf::from(expand_variables(typed));
+    if typed.len() == 2 && typed.ends_with(':') {
+        p = PathBuf::from(format!("{typed}\\")); // "D:" alone would mean something else
+    }
+    if !p.is_absolute() {
+        p = current().join(p);
+    }
+    if p.is_dir() {
+        go(p);
+        with(|f| unsafe { _ = SetFocus(Some(f.list)) });
+    } else if p.is_file() {
+        open(&p, "", p.parent());
+    } else {
+        say(format!("Can't find {typed}"));
+    }
+}
+
+fn start_op(op: Op, from: Vec<PathBuf>, to: Option<PathBuf>) {
+    if from.is_empty() {
+        return;
+    }
+    // Not every copy tool handles very long paths safely, so refuse rather than do half the job.
+    if from.iter().chain(&to).any(|p| p.as_os_str().len() >= 259) {
+        return say("That path is too long to copy, move or delete here.");
+    }
+    with(|f| {
+        f.ops.set(f.ops.get() + 1);
+        run_op(raw(f.hwnd), op, from, to);
+    });
+}
+
+fn copy(cut: bool) {
+    if at_drives() {
+        return;
+    }
+    let v: Vec<PathBuf> = selected().into_iter().map(|e| e.path).collect();
+    if v.is_empty() {
+        return;
+    }
+    let ok = with(|f| Some(clipboard_set(f.hwnd, &v, cut))) == Some(true);
+    say(if !ok {
+        "The clipboard is in use by another program. Try again.".to_string()
+    } else {
+        format!("{} {} ready to paste", v.len(), if v.len() == 1 { "item" } else { "items" })
+    });
+}
+
+fn paste() {
+    if at_drives() {
+        return;
+    }
+    let to = current();
+    let Some((v, cut)) = with(|f| clipboard_get(f.hwnd)) else { return };
+    let same = v.iter().all(|p| p.parent() == Some(&to));
+    // One operation can't mix files from here with files from elsewhere.
+    if !same && v.iter().any(|p| p.parent() == Some(&to)) {
+        return say("Some of these files are already in this folder.");
+    }
+    if cut {
+        if same {
+            return;
+        }
+        with(|f| clipboard_clear(f.hwnd));
+    }
+    if !same {
+        with(|f| *f.select_next.borrow_mut() = v.iter().map(|p| file_name(p)).collect());
+    }
+    start_op(if cut { Op::Move } else if same { Op::Duplicate } else { Op::Copy }, v, Some(to));
+}
+
+fn delete(forever: bool) {
+    if at_drives() {
+        return;
+    }
+    let v = selected().into_iter().map(|e| e.path).collect();
+    start_op(if forever { Op::DeleteForever } else { Op::Recycle }, v, None);
+}
+
+fn new_folder() {
+    if at_drives() || with(|f| f.searching.get()) {
+        return;
+    }
+    let dir = current();
+    let name = unique_name("New folder", |n| dir.join(n).exists());
+    match std::fs::create_dir(dir.join(&name)) {
+        Ok(()) => {
+            with(|f| {
+                *f.select_next.borrow_mut() = vec![name];
+                f.rename_next.set(true);
+                set_text(f.filter, "");
+            });
+            reload();
+        }
+        Err(e) => say(format!("Can't create a folder here: {e}")),
+    }
+}
+
+fn finish_rename(row: usize, new: String) {
+    let e = with(|f| f.view.borrow().get(row).and_then(|&i| f.items.borrow().get(i).cloned()));
+    let Some(e) = e else { return };
+    let new = new.trim_start().to_string();
+    if new == file_name(&e.path) {
+        return;
+    }
+    if let Some(problem) = name_problem(&new) {
+        return say(problem);
+    }
+    let to = e.path.with_file_name(&new);
+    // MoveFile, unlike Rust's rename, never replaces an existing file.
+    match unsafe { MoveFileW(w(&e.path).p(), w(&to).p()) } {
+        Ok(()) => with(|f| *f.select_next.borrow_mut() = vec![new]),
+        Err(x) if x.code() == ERROR_ALREADY_EXISTS.to_hresult() => say(format!("\u{201c}{new}\u{201d} already exists here.")),
+        Err(x) => say(format!("Can't rename: {}", x.message())),
+    }
+}
+
+fn toggle_hidden() {
+    let on = with(|f| {
+        f.show_hidden.set(!f.show_hidden.get());
+        f.show_hidden.get()
+    });
+    reload();
+    say(if on { "Showing hidden files" } else { "" });
+}
+
+fn focus_box(address: bool) {
+    with(|f| unsafe {
+        let h = if address { f.address } else { f.filter };
+        _ = SetFocus(Some(h));
+        send(h, EM_SETSEL, 0, -1);
+    });
+}
+
+fn properties() {
+    let mut v: Vec<PathBuf> = selected().into_iter().map(|e| e.path).collect();
+    if v.is_empty() && !at_drives() {
+        v.push(current());
+    }
+    with(|f| show_properties(f.hwnd, &v));
+}
+
+fn key(k: VIRTUAL_KEY) -> bool {
+    let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+    let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
+    // AltGr types characters on Turkish keyboards and must not trigger shortcuts.
+    if renaming() || (ctrl && alt) {
+        return false;
+    }
+    let focus = unsafe { GetFocus() };
+    let (in_address, in_filter) = with(|f| (focus == f.address, focus == f.filter));
+    let in_list = !in_address && !in_filter;
+    match k {
+        VK_LEFT if alt => step(true),
+        VK_RIGHT if alt => step(false),
+        VK_UP if alt => up(),
+        VK_D if alt => focus_box(true),
+        VK_RETURN if alt => properties(),
+        _ if alt => return false,
+        VK_L if ctrl => focus_box(true),
+        VK_F if ctrl => focus_box(false),
+        VK_H if ctrl => toggle_hidden(),
+        VK_N if ctrl && shift => new_folder(),
+        VK_N if ctrl => open_file_manager(Some(&current())),
+        VK_W if ctrl => with(|f| unsafe { _ = PostMessageW(Some(f.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }),
+        VK_F5 => reload(),
+        VK_F4 => focus_box(true),
+        VK_TAB => with(|f| unsafe {
+            let ring = [f.address, f.filter, f.list];
+            let i = ring.iter().position(|h| *h == focus).unwrap_or(2);
+            _ = SetFocus(Some(ring[(i + if shift { 2 } else { 1 }) % 3]));
+        }),
+        VK_RETURN if in_address => open_address(),
+        VK_RETURN if in_filter => search_below(),
+        VK_DOWN if in_filter => with(|f| unsafe { _ = SetFocus(Some(f.list)) }),
+        VK_ESCAPE => {
+            let was_searching = with(|f| {
+                set_text(f.filter, "");
+                set_text(f.address, &if at_drives() { "This PC".into() } else { f.path.borrow().display().to_string() });
+                unsafe { _ = SetFocus(Some(f.list)) };
+                f.searching.get()
+            });
+            if was_searching {
+                reload();
+            }
+        }
+        VK_BACK if in_list => step(true),
+        VK_F2 if in_list => rename_selected(),
+        VK_DELETE if in_list => delete(shift),
+        VK_C if ctrl && in_list => copy(false),
+        VK_X if ctrl && in_list => copy(true),
+        VK_V if ctrl && in_list => paste(),
+        VK_A if ctrl && in_list => with(|f| set_state(f.list, usize::MAX, LVIS_SELECTED)),
+        _ => return false,
+    }
+    true
+}
+
+fn context_menu(at: POINT) {
+    let sel = selected();
+    let drives = at_drives();
+    let mut items: Vec<(usize, &str)> = Vec::new();
+    if sel.is_empty() {
+        if !drives {
+            items.extend([(20, "New folder\tCtrl+Shift+N"), (21, "Paste\tCtrl+V"), (0, ""), (22, "Open in Terminal")]);
+        }
+        items.extend([(23, "Refresh\tF5"), (24, "Show or hide hidden files\tCtrl+H")]);
+        if !drives {
+            items.extend([(0, ""), (9, "Properties\tAlt+Enter")]);
+        }
+    } else {
+        items.push((1, "Open\tEnter"));
+        if sel.len() == 1 && sel[0].is_dir {
+            items.push((2, "Open in new window"));
+        }
+        if with(|f| f.searching.get()) {
+            items.push((10, "Show in its folder"));
+        }
+        if !drives {
+            items.extend([(0, ""), (3, "Cut\tCtrl+X"), (4, "Copy\tCtrl+C"), (5, "Copy path"), (0, "")]);
+            if sel.len() == 1 {
+                items.push((6, "Rename\tF2"));
+            }
+            items.push((7, "Delete\tDel"));
+        }
+        items.extend([(0, ""), (8, "More Windows options\u{2026}"), (9, "Properties\tAlt+Enter")]);
+    }
+    let h = hwnd(with(|f| raw(f.hwnd)));
+    // The list may reload while the menu is open, so act on what was selected when it opened.
+    let paths: Vec<PathBuf> = sel.iter().map(|e| e.path.clone()).collect();
+    match popup(h, at, &items) {
+        1 if sel.len() == 1 => open_entry(&sel[0]),
+        1 => sel.iter().filter(|e| !e.is_dir).take(15).for_each(open_entry),
+        2 => open_file_manager(Some(&paths[0])),
+        3 => copy(true),
+        4 => copy(false),
+        5 => {
+            let text: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+            clipboard_text(h, &text.join("\r\n"));
+        }
+        6 => rename_selected(),
+        7 => start_op(Op::Recycle, paths, None),
+        8 => {
+            let r = shell_menu(h, &paths, at, |m| with(|f| *f.menu.borrow_mut() = m));
+            if let Err(e) = r {
+                say(format!("Windows has no menu for this: {}", e.message()));
+            }
+        }
+        9 => properties(),
+        10 => {
+            with(|f| *f.select_next.borrow_mut() = vec![file_name(&paths[0])]);
+            go(paths[0].parent().map(Path::to_path_buf).unwrap_or_default());
+        }
+        20 => new_folder(),
+        21 => paste(),
+        22 => open_terminal(&current()),
+        23 => reload(),
+        24 => toggle_hidden(),
+        _ => {}
+    }
+}
+
+// ---- Drawing ----
+
+fn layout() {
+    with(|f| unsafe {
+        let s = |v| scale(f.hwnd, v);
+        let r = client(f.hwnd);
+        let filter = s(230);
+        _ = MoveWindow(f.list, s(SIDE), s(BAR), (r.right - s(SIDE)).max(0), (r.bottom - s(BAR) - s(FOOT)).max(0), true);
+        let left = s(132);
+        _ = MoveWindow(f.address, left + s(10), s(17), (r.right - filter - s(28) - left - s(20)).max(0), s(18), true);
+        _ = MoveWindow(f.filter, r.right - filter - s(2), s(17), filter - s(20), s(18), true);
+        let mut rest = client(f.list).right;
+        for (i, (_, cx)) in COLUMNS.iter().enumerate().skip(1) {
+            send(f.list, LVM_SETCOLUMNWIDTH, i, s(*cx) as isize);
+            rest -= s(*cx);
+        }
+        send(f.list, LVM_SETCOLUMNWIDTH, 0, rest.max(s(160)) as isize);
+        redraw(f.hwnd);
+    });
+}
+
+fn spots(f: &Files) -> Vec<(Spot, RECT)> {
+    let s = |v| scale(f.hwnd, v);
+    let mut v = vec![
+        (Spot::Back, rect(s(8), s(9), s(36), s(33))),
+        (Spot::Forward, rect(s(48), s(9), s(36), s(33))),
+        (Spot::Up, rect(s(88), s(9), s(36), s(33))),
+    ];
+    for i in 0..f.places.borrow().len() {
+        v.push((Spot::Place(i), rect(s(8), s(BAR + 4) + s(PLACE) * i as i32, s(SIDE - 16), s(PLACE - 2))));
+    }
+    v
+}
+
+fn draw(f: &Files, dc: HDC, r: RECT) {
+    let s = |v| scale(f.hwnd, v);
+    fill(dc, &r, PANEL);
+    let filter = s(230);
+    round(dc, &RECT { left: s(132), top: s(9), right: r.right - filter - s(20), bottom: s(42) }, s(8), FIELD);
+    round(dc, &RECT { left: r.right - filter - s(12), top: s(9), right: r.right - s(10), bottom: s(42) }, s(8), FIELD);
+    let places = f.places.borrow();
+    let here = f.path.borrow();
+    for (spot, r) in spots(f) {
+        let hot = f.hover.get() == Some(spot);
+        if let Spot::Place(i) = spot {
+            let p = &places[i];
+            let on = p.path == *here;
+            if on || hot {
+                round(dc, &r, s(8), if on { SELECTED } else { HOVER });
+            }
+            let mid = (r.top + r.bottom - s(16)) / 2;
+            if p.icon.is_invalid() {
+                round(dc, &rect(r.left + s(10), mid + s(2), s(16), s(12)), s(3), ACCENT);
+            } else {
+                unsafe { _ = DrawIconEx(dc, r.left + s(10), mid, p.icon, s(16), s(16), 0, None, DI_NORMAL) };
+            }
+            let label = RECT { left: r.left + s(36), right: r.right - s(6), bottom: r.bottom - if p.used.is_some() { s(5) } else { 0 }, ..r };
+            text(dc, f.font.get(), &p.name, label, TEXT, DT_LEFT);
+            if let Some(u) = p.used {
+                let track = rect(r.left + s(36), r.bottom - s(6), s(130), s(3));
+                fill(dc, &track, LINE);
+                fill(dc, &RECT { right: track.left + (s(130) as f64 * u) as i32, ..track }, if u > 0.9 { rgb(220, 60, 60) } else { MUTED });
+            }
+        } else {
+            let (label, on) = match spot {
+                Spot::Back => ("\u{2190}", !f.back.borrow().is_empty()),
+                Spot::Forward => ("\u{2192}", !f.forward.borrow().is_empty()),
+                _ => ("\u{2191}", !here.as_os_str().is_empty()),
+            };
+            if hot && on {
+                round(dc, &r, s(8), HOVER);
+            }
+            text(dc, f.font.get(), label, r, if on { TEXT } else { LINE }, DT_CENTER);
+        }
+    }
+    drop((places, here));
+
+    let n = f.view.borrow().len();
+    let mut status = if f.searching.get() {
+        format!("{n} found{}", if f.busy.get() { ", still searching\u{2026}" } else { "" })
+    } else if f.busy.get() {
+        "Loading\u{2026}".into()
+    } else {
+        format!("{n} {}", if n == 1 { "item" } else { "items" })
+    };
+    if f.ops.get() > 0 {
+        status += "   \u{00b7}   Working on files\u{2026}";
+    }
+    if send(f.list, LVM_GETSELECTEDCOUNT, 0, 0) > 0 {
+        let (mut count, mut bytes, mut folders) = (0, 0, false);
+        let (items, view) = (f.items.borrow(), f.view.borrow());
+        let mut i = -1isize;
+        loop {
+            i = send(f.list, LVM_GETNEXTITEM, i as usize, LVNI_SELECTED as isize);
+            let Some(e) = usize::try_from(i).ok().and_then(|i| items.get(*view.get(i)?)) else { break };
+            count += 1;
+            bytes += e.size;
+            folders |= e.is_dir;
+        }
+        status += &format!("   \u{00b7}   {count} selected");
+        if !folders {
+            status += &format!(", {}", human_size(bytes));
+        }
+    }
+    let note = f.note.borrow();
+    if !note.is_empty() {
+        status += &format!("   \u{00b7}   {note}");
+    }
+    let foot = RECT { left: s(SIDE) + s(10), top: r.bottom - s(FOOT), right: r.right - s(10), bottom: r.bottom };
+    text(dc, f.small.get(), &status, foot, MUTED, DT_LEFT);
+}
+
+fn redraw_status(f: &Files) {
+    let mut r = client(f.hwnd);
+    r.top = r.bottom - scale(f.hwnd, FOOT);
+    unsafe { _ = InvalidateRect(Some(f.hwnd), Some(&r), false) };
+}
+
+fn date_text(ticks: u64) -> String {
+    if ticks == 0 {
+        return String::new();
+    }
+    unsafe {
+        let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+        let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+        if FileTimeToSystemTime(&ft, &mut utc).is_err() || SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err() {
+            return String::new();
+        }
+        let (mut d, mut t) = ([0u16; 80], [0u16; 80]);
+        GetDateFormatEx(PCWSTR::null(), DATE_SHORTDATE, Some(&local), PCWSTR::null(), Some(&mut d), PCWSTR::null());
+        GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, Some(&local), PCWSTR::null(), Some(&mut t));
+        format!("{} {}", from_wide(&d), from_wide(&t))
+    }
+}
+
+/// Icon position in the system's icon list. Most files share one per extension.
+fn image(f: &Files, e: &Entry) -> i32 {
+    let drive = e.is_dir && e.path.parent().is_none();
+    let ext = extension(&e.path);
+    let own = drive || (!e.is_dir && matches!(ext.as_str(), "exe" | "lnk" | "ico" | "url" | "msi" | "scr"));
+    let key = if own { e.path.display().to_string() } else if e.is_dir { "/".into() } else { ext };
+    if let Some(i) = f.images.borrow().get(&key) {
+        return *i;
+    }
+    let i = shell_info(&e.path, e.is_dir, own).image;
+    f.images.borrow_mut().insert(key, i);
+    i
+}
+
+fn fill_cell(f: &Files, it: &mut LVITEMW) {
+    let e = {
+        let (items, view) = (f.items.borrow(), f.view.borrow());
+        match view.get(it.iItem as usize).and_then(|&i| items.get(i)) {
+            Some(e) => e.clone(),
+            None => return,
+        }
+    };
+    if it.mask.contains(LVIF_TEXT) && it.cchTextMax > 0 && !it.pszText.is_null() {
+        let s = match it.iSubItem {
+            0 => e.name.clone(),
+            1 => date_text(e.modified),
+            2 => e.kind.clone(),
+            _ if e.is_dir && e.size == 0 => String::new(),
+            _ => human_size(e.size),
+        };
+        let max = it.cchTextMax as usize - 1;
+        let text: Vec<u16> = s.encode_utf16().take(max).chain([0]).collect();
+        unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), it.pszText.0, text.len()) };
+    }
+    if it.mask.contains(LVIF_IMAGE) {
+        it.iImage = image(f, &e);
+    }
+}
+
+fn notify(lp: LPARAM) -> LRESULT {
+    unsafe {
+        let head = &*(lp.0 as *const NMHDR);
+        if with(|f| head.hwndFrom != f.list) {
+            return LRESULT(0);
+        }
+        match head.code {
+            LVN_GETDISPINFOW => with(|f| fill_cell(f, &mut (*(lp.0 as *mut NMLVDISPINFOW)).item)),
+            LVN_ITEMCHANGED | LVN_ODSTATECHANGED => with(redraw_status),
+            LVN_COLUMNCLICK => {
+                let c = (*(lp.0 as *const NMLISTVIEW)).iSubItem as usize;
+                resort([SortKey::Name, SortKey::Modified, SortKey::Kind, SortKey::Size][c.min(3)]);
+            }
+            LVN_ITEMACTIVATE => {
+                let i = (*(lp.0 as *const NMITEMACTIVATE)).iItem;
+                let e = with(|f| f.view.borrow().get(i as usize).and_then(|&i| f.items.borrow().get(i).cloned()));
+                if let Some(e) = e.or_else(|| selected().into_iter().next()) {
+                    open_entry(&e);
+                }
+            }
+            LVN_BEGINLABELEDITW => {
+                if at_drives() {
+                    return LRESULT(1);
+                }
+                with(|f| _ = PostMessageW(Some(f.hwnd), SELECT_STEM, WPARAM(0), LPARAM(0)));
+            }
+            LVN_ENDLABELEDITW => {
+                let it = &(*(lp.0 as *const NMLVDISPINFOW)).item;
+                if !it.pszText.is_null() {
+                    finish_rename(it.iItem as usize, it.pszText.to_string().unwrap_or_default());
+                }
+                // Also picks up changes that were held back while the name was being typed.
+                if !with(|f| f.searching.get()) {
+                    with(|f| _ = PostMessageW(Some(f.hwnd), CHANGED, WPARAM(0), LPARAM(0)));
+                } else if !it.pszText.is_null() {
+                    search_below();
+                }
+            }
+            LVN_ODFINDITEMW => {
+                let q = &*(lp.0 as *const NMLVFINDITEMW);
+                if q.lvfi.flags.0 & (LVFI_STRING.0 | LVFI_PARTIAL.0 | LVFI_SUBSTRING.0) == 0 {
+                    return LRESULT(-1);
+                }
+                let want = fold(&q.lvfi.psz.to_string().unwrap_or_default());
+                let hit = with(|f| {
+                    let (items, view) = (f.items.borrow(), f.view.borrow());
+                    let n = view.len();
+                    let from = q.iStart.max(0) as usize;
+                    Some((0..n).map(|i| (from + i) % n).find(|&i| fold(&items[view[i]].name).starts_with(&want)).map_or(-1, |i| i as isize))
+                });
+                return LRESULT(hit.unwrap_or(-1));
+            }
+            LVN_BEGINDRAG if !at_drives() => {
+                let v: Vec<PathBuf> = selected().into_iter().map(|e| e.path).collect();
+                let h = hwnd(with(|f| {
+                    f.dragging.set(true);
+                    raw(f.hwnd)
+                }));
+                drag_out(h, &v);
+                with(|f| f.dragging.set(false));
+            }
+            NM_CUSTOMDRAW => {
+                let d = &mut *(lp.0 as *mut NMLVCUSTOMDRAW);
+                if d.nmcd.dwDrawStage == CDDS_PREPAINT {
+                    return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
+                }
+                if d.nmcd.dwDrawStage == CDDS_ITEMPREPAINT {
+                    let dim = with(|f| {
+                        let items = f.items.borrow();
+                        f.view.borrow().get(d.nmcd.dwItemSpec).and_then(|&i| items.get(i)).is_some_and(|e| e.hidden)
+                    });
+                    d.clrText = if dim { MUTED } else { TEXT };
+                }
+            }
+            _ => {}
+        }
+        LRESULT(0)
+    }
+}
+
+/// Draws the column headings to match the dark window, and receives dropped files.
+extern "system" fn list_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+    unsafe {
+        if m == WM_DROPFILES {
+            let v = dropped(HDROP(wp.0 as *mut _));
+            if !at_drives() && !with(|f| f.dragging.get()) {
+                start_op(Op::Copy, v, Some(current()));
+            }
+            return LRESULT(0);
+        }
+        if m == WM_NOTIFY {
+            let d = &*(lp.0 as *const NMCUSTOMDRAW);
+            if d.hdr.code == NM_CUSTOMDRAW && d.hdr.hwndFrom.0 as isize == send(h, LVM_GETHEADER, 0, 0) {
+                if d.dwDrawStage == CDDS_PREPAINT {
+                    fill(d.hdc, &client(d.hdr.hwndFrom), PANEL);
+                    return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
+                }
+                if d.dwDrawStage == CDDS_ITEMPREPAINT {
+                    let i = d.dwItemSpec;
+                    let s = |v| scale(h, v);
+                    fill(d.hdc, &d.rc, if d.uItemState.contains(CDIS_SELECTED) { HOVER } else { PANEL });
+                    fill(d.hdc, &RECT { left: d.rc.right - 1, ..d.rc }, LINE);
+                    with(|f| {
+                        let (k, desc) = f.sort.get();
+                        let on = [SortKey::Name, SortKey::Modified, SortKey::Kind, SortKey::Size].get(i) == Some(&k);
+                        let arrow = if !on { "" } else if desc { "  \u{2193}" } else { "  \u{2191}" };
+                        let r = RECT { left: d.rc.left + s(8), right: d.rc.right - s(8), ..d.rc };
+                        let label = format!("{}{arrow}", COLUMNS.get(i).map_or("", |c| c.0));
+                        text(d.hdc, f.small.get(), &label, r, MUTED, if i == 3 { DT_RIGHT } else { DT_LEFT });
+                    });
+                    return LRESULT(CDRF_SKIPDEFAULT as isize);
+                }
+            }
+        }
+        DefSubclassProc(h, m, wp, lp)
+    }
+}
+
+extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        if F.with(|f| f.get().is_none()) {
+            return DefWindowProcW(h, m, wp, lp);
+        }
+        // Windows' own menu fills its submenus (Open with, Send to) through these messages.
+        if matches!(m, WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR) {
+            if let Some(menu) = with(|f| f.menu.borrow().clone()) {
+                let mut r = LRESULT(0);
+                if menu.HandleMenuMsg2(m, wp, lp, Some(&mut r)).is_ok() {
+                    return r;
+                }
+            }
+        }
+        let at = |lp: LPARAM| with(|f| spots(f).into_iter().find(|(_, r)| inside(r, lo(lp.0), hi(lp.0))).map(|s| s.0));
+        match m {
+            WM_PAINT => with(|f| paint(h, |dc, r| draw(f, dc, r))),
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_SIZE => layout(),
+            WM_GETMINMAXINFO => {
+                let i = &mut *(lp.0 as *mut MINMAXINFO);
+                i.ptMinTrackSize = POINT { x: scale(h, 640), y: scale(h, 360) };
+            }
+            WM_DPICHANGED => {
+                let r = *(lp.0 as *const RECT);
+                with(set_fonts);
+                _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                layout();
+            }
+            WM_SETFOCUS => with(|f| _ = SetFocus(Some(f.list))),
+            WM_CTLCOLOREDIT => {
+                let dc = HDC(wp.0 as *mut _);
+                SetTextColor(dc, TEXT);
+                SetBkColor(dc, FIELD);
+                SetDCBrushColor(dc, FIELD);
+                return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
+            }
+            WM_COMMAND if (wp.0 >> 16) as u32 == EN_CHANGE && with(|f| lp.0 == raw(f.filter)) => {
+                // Typing during a search goes back to filtering the folder itself.
+                if with(|f| f.searching.get()) {
+                    reload();
+                } else {
+                    apply_filter();
+                }
+            }
+            WM_NOTIFY => return notify(lp),
+            WM_MOUSEMOVE => {
+                let spot = at(lp);
+                if with(|f| f.hover.replace(spot) != spot) {
+                    redraw(h);
+                }
+                let mut t = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0,
+                };
+                _ = TrackMouseEvent(&mut t);
+            }
+            WM_MOUSELEAVE => {
+                with(|f| f.hover.set(None));
+                redraw(h);
+            }
+            WM_LBUTTONUP => match at(lp) {
+                Some(Spot::Back) => step(true),
+                Some(Spot::Forward) => step(false),
+                Some(Spot::Up) => up(),
+                Some(Spot::Place(i)) => {
+                    if let Some(p) = with(|f| f.places.borrow().get(i).map(|p| p.path.clone())) {
+                        go(p);
+                    }
+                }
+                None => {}
+            },
+            WM_CONTEXTMENU if with(|f| wp.0 as isize == raw(f.list)) => {
+                let mut p = POINT { x: lo(lp.0), y: hi(lp.0) };
+                if lp.0 == -1 {
+                    // Opened from the keyboard
+                    p = POINT { x: scale(h, SIDE + 40), y: scale(h, BAR + 50) };
+                    _ = ClientToScreen(h, &mut p);
+                }
+                context_menu(p);
+            }
+            WM_DEVICECHANGE => {
+                with(load_places);
+                if at_drives() {
+                    reload();
+                }
+            }
+            LOADED => loaded(*Box::from_raw(lp.0 as *mut Loaded)),
+            FOUND => found(*Box::from_raw(lp.0 as *mut Found)),
+            CHANGED => {
+                let ours = with(|f| wp.0 == 0 || wp.0 as u64 == f.newest.load(Relaxed));
+                if ours && !renaming() {
+                    reload();
+                }
+            }
+            SELECT_STEM => {
+                let (edit, e) = with(|f| (send(f.list, LVM_GETEDITCONTROL, 0, 0), selected().into_iter().next()));
+                if let (true, Some(e)) = (edit != 0, e) {
+                    let name = file_name(&e.path);
+                    let stem = if e.is_dir { &name } else { name.rsplit_once('.').map_or(&*name, |s| if s.0.is_empty() { &*name } else { s.0 }) };
+                    if with(|f| f.searching.get()) {
+                        set_text(hwnd(edit), &name); // results show a longer, relative path
+                    }
+                    send(hwnd(edit), EM_SETSEL, 0, stem.encode_utf16().count() as isize);
+                }
+            }
+            OP_DONE => {
+                with(|f| f.ops.set(f.ops.get().saturating_sub(1)));
+                if with(|f| f.closing.get() && f.ops.get() == 0) {
+                    _ = DestroyWindow(h);
+                    return LRESULT(0);
+                }
+                if with(|f| f.searching.get()) {
+                    search_below();
+                } else {
+                    reload();
+                }
+                if wp.0 != 0 {
+                    say(format!("Windows could not finish that (error {}).", wp.0));
+                }
+            }
+            WM_CLOSE => {
+                if with(|f| f.ops.get() > 0) {
+                    // Let a running copy finish before the program goes away.
+                    with(|f| f.closing.set(true));
+                    _ = ShowWindow(h, SW_HIDE);
+                } else {
+                    _ = DestroyWindow(h);
+                }
+            }
+            WM_DESTROY => PostQuitMessage(0),
+            _ => return DefWindowProcW(h, m, wp, lp),
+        }
+        LRESULT(0)
+    }
+}

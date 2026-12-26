@@ -1,0 +1,58 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+#[cfg_attr(not(windows), allow(dead_code))]
+mod core;
+
+#[cfg(windows)]
+mod bar;
+#[cfg(windows)]
+mod files;
+#[cfg(windows)]
+mod index;
+#[cfg(windows)]
+mod launch;
+#[cfg(windows)]
+mod launcher;
+#[cfg(windows)]
+mod shellops;
+#[cfg(windows)]
+mod util;
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("ExplorerRust only runs on Windows. Build it with --target x86_64-pc-windows-gnu.");
+}
+
+#[cfg(windows)]
+fn main() {
+    use windows::Win32::System::Ole::OleInitialize;
+    log_crashes();
+    unsafe { _ = OleInitialize(None) };
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match args.first().and_then(|a| a.to_str()) {
+        Some("--files") => files::run(args.get(1).map(Into::into)),
+        Some("--bottom") => bar::run(true),
+        None => bar::run(false),
+        Some(_) => {
+            util::message(
+                None,
+                "Usage:\n\nexplorer-rust.exe\tTaskbar at the top of the screen\nexplorer-rust.exe --bottom\tTaskbar at the bottom\nexplorer-rust.exe --files [folder]\tFile manager",
+                Default::default(),
+            );
+        }
+    }
+}
+
+/// There is no console to print to, so a crash leaves its reason in a file.
+#[cfg(windows)]
+fn log_crashes() {
+    std::panic::set_hook(Box::new(|info| {
+        use std::io::Write;
+        let Some(dir) = std::env::var_os("LOCALAPPDATA") else { return };
+        let dir = std::path::Path::new(&dir).join("ExplorerRust");
+        _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log")) {
+            _ = writeln!(f, "{} {info}", env!("CARGO_PKG_VERSION"));
+        }
+    }));
+}
