@@ -146,6 +146,24 @@ pub fn clipboard_get(h: HWND) -> Option<(Vec<PathBuf>, bool)> {
     }
 }
 
+/// Pastes files into a folder. Returns a message when there is something to say.
+pub fn paste_into(h: HWND, to: &Path) -> Option<&'static str> {
+    let (v, cut) = clipboard_get(h)?;
+    let same = v.iter().all(|p| p.parent() == Some(to));
+    // One operation can't mix files from here with files from elsewhere.
+    if !same && v.iter().any(|p| p.parent() == Some(to)) {
+        return Some("Some of these files are already in this folder.");
+    }
+    if cut {
+        if same {
+            return None;
+        }
+        clipboard_clear(h);
+    }
+    run_op(raw(h), if cut { Op::Move } else if same { Op::Duplicate } else { Op::Copy }, v, Some(to.to_path_buf()));
+    None
+}
+
 pub fn clipboard_clear(h: HWND) {
     if let Some(_c) = Clipboard::open(h) {
         unsafe { _ = EmptyClipboard() };
@@ -249,7 +267,9 @@ pub fn popup(h: HWND, at: POINT, items: &[(usize, &str)]) -> usize {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return 0 };
         for (id, label) in items {
-            _ = if label.is_empty() { AppendMenuW(m, MF_SEPARATOR, 0, None) } else { AppendMenuW(m, MF_STRING, *id, w(label).p()) };
+            _ = if *id == 0 && !label.is_empty() {
+                AppendMenuW(m, MF_STRING | MF_GRAYED, 0, w(label).p())
+            } else if label.is_empty() { AppendMenuW(m, MF_SEPARATOR, 0, None) } else { AppendMenuW(m, MF_STRING, *id, w(label).p()) };
         }
         // Without this the menu would stay open after a click elsewhere.
         _ = SetForegroundWindow(h);

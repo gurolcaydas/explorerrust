@@ -19,15 +19,59 @@ pub const APP_NAME: &str = "ExplorerRust";
 pub const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
 }
-pub const BG: COLORREF = rgb(28, 28, 32);
-pub const PANEL: COLORREF = rgb(36, 36, 41);
-pub const FIELD: COLORREF = rgb(48, 48, 55);
-pub const HOVER: COLORREF = rgb(55, 55, 63);
-pub const SELECTED: COLORREF = rgb(74, 58, 52);
-pub const LINE: COLORREF = rgb(62, 62, 70);
-pub const TEXT: COLORREF = rgb(236, 236, 240);
-pub const MUTED: COLORREF = rgb(160, 160, 170);
-pub const ACCENT: COLORREF = rgb(226, 112, 62);
+
+#[derive(Clone, Copy)]
+pub struct Theme {
+    pub light: bool,
+    pub accent: COLORREF,
+}
+static THEME: std::sync::RwLock<Theme> = std::sync::RwLock::new(Theme { light: false, accent: rgb(226, 112, 62) });
+
+pub fn set_theme(t: Theme) {
+    *THEME.write().unwrap() = t;
+}
+pub fn theme() -> Theme {
+    *THEME.read().unwrap()
+}
+fn pick(dark: COLORREF, light: COLORREF) -> COLORREF {
+    if theme().light { light } else { dark }
+}
+pub fn bg() -> COLORREF {
+    pick(rgb(28, 28, 32), rgb(250, 250, 251))
+}
+pub fn panel() -> COLORREF {
+    pick(rgb(36, 36, 41), rgb(238, 238, 241))
+}
+pub fn field() -> COLORREF {
+    pick(rgb(48, 48, 55), rgb(255, 255, 255))
+}
+pub fn hover() -> COLORREF {
+    pick(rgb(55, 55, 63), rgb(224, 224, 230))
+}
+pub fn line() -> COLORREF {
+    pick(rgb(62, 62, 70), rgb(208, 208, 214))
+}
+pub fn ink() -> COLORREF {
+    pick(rgb(236, 236, 240), rgb(28, 28, 32))
+}
+pub fn muted() -> COLORREF {
+    pick(rgb(160, 160, 170), rgb(98, 98, 108))
+}
+pub fn accent() -> COLORREF {
+    theme().accent
+}
+/// The accent color, thinned out over the background.
+pub fn chosen() -> COLORREF {
+    mix(bg(), accent(), if theme().light { 26 } else { 24 })
+}
+/// `percent` of the second color over the first.
+pub fn mix(a: COLORREF, b: COLORREF, percent: u32) -> COLORREF {
+    let part = |shift: u32| {
+        let (x, y) = (a.0 >> shift & 255, b.0 >> shift & 255);
+        ((x * (100 - percent) + y * percent) / 100) << shift
+    };
+    COLORREF(part(0) | part(8) | part(16))
+}
 
 /// A NUL-terminated UTF-16 string that lives long enough to be passed to Windows.
 pub struct W(pub Vec<u16>);
@@ -127,6 +171,44 @@ pub fn text(dc: HDC, font: HFONT, s: &str, r: RECT, c: COLORREF, flags: DRAW_TEX
     }
 }
 
+/// Text over several lines.
+pub fn paragraph(dc: HDC, font: HFONT, s: &str, r: RECT, c: COLORREF) {
+    let mut buf: Vec<u16> = s.encode_utf16().collect();
+    if buf.is_empty() {
+        return;
+    }
+    let mut r = r;
+    unsafe {
+        let old = SelectObject(dc, font.into());
+        SetTextColor(dc, c);
+        SetBkMode(dc, TRANSPARENT);
+        DrawTextW(dc, &mut buf, &mut r, DT_NOPREFIX | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
+        SelectObject(dc, old);
+    }
+}
+
+/// The font with Windows 10's own symbols, when this PC has it.
+pub fn symbol_font(h: HWND, px: i32) -> Option<HFONT> {
+    unsafe {
+        let name = w!("Segoe MDL2 Assets");
+        let f = CreateFontW(
+            -scale(h, px), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY, 0, name,
+        );
+        let dc = GetDC(Some(h));
+        let old = SelectObject(dc, f.into());
+        let mut face = [0u16; 64];
+        GetTextFaceW(dc, Some(&mut face));
+        SelectObject(dc, old);
+        ReleaseDC(Some(h), dc);
+        if from_wide(&face).eq_ignore_ascii_case(&name.to_string().unwrap_or_default()) {
+            return Some(f);
+        }
+        _ = DeleteObject(f.into());
+        None
+    }
+}
+
 /// Paints through an off-screen bitmap, so nothing flickers.
 pub fn paint(h: HWND, draw: impl FnOnce(HDC, RECT)) {
     unsafe {
@@ -142,6 +224,21 @@ pub fn paint(h: HWND, draw: impl FnOnce(HDC, RECT)) {
         _ = DeleteObject(bmp.into());
         _ = DeleteDC(mem);
         _ = EndPaint(h, &ps);
+    }
+}
+
+/// Lays a see-through color over an area.
+pub fn shade(dc: HDC, r: &RECT, c: COLORREF, alpha: u8) {
+    unsafe {
+        let mem = CreateCompatibleDC(Some(dc));
+        let bmp = CreateCompatibleBitmap(dc, 1, 1);
+        let old = SelectObject(mem, bmp.into());
+        SetPixel(mem, 0, 0, c);
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: 0 };
+        _ = AlphaBlend(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, mem, 0, 0, 1, 1, blend);
+        SelectObject(mem, old);
+        _ = DeleteObject(bmp.into());
+        _ = DeleteDC(mem);
     }
 }
 
@@ -164,7 +261,7 @@ pub fn draw_bitmap(dc: HDC, bmp: HBITMAP, x: i32, y: i32, size: i32) {
 }
 
 pub fn dark_frame(h: HWND) {
-    let on: i32 = 1;
+    let on: i32 = !theme().light as i32;
     unsafe {
         if DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as *const _, 4).is_err() {
             // Windows 10 before version 2004 used another number for the same setting.
@@ -265,11 +362,34 @@ pub fn type_icon(path: &Path, is_dir: bool, small: bool) -> HICON {
     i.hIcon
 }
 
+/// The large icon of an existing program or file.
+pub fn file_icon(path: &str) -> HICON {
+    let mut i = SHFILEINFOW::default();
+    unsafe {
+        SHGetFileInfoW(
+            w(path).p(), Default::default(), Some(&mut i), size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_LARGEICON,
+        )
+    };
+    i.hIcon
+}
+
 /// The icon the Start menu would show for an app or shortcut.
 pub fn item_bitmap(parsing_name: &str, px: i32) -> Option<HBITMAP> {
     unsafe {
         let f: IShellItemImageFactory = SHCreateItemFromParsingName(w(parsing_name).p(), None).ok()?;
         f.GetImage(SIZE { cx: px, cy: px }, SIIGBF_ICONONLY).ok()
+    }
+}
+
+pub fn process_path(pid: u32) -> String {
+    use windows::Win32::System::Threading::*;
+    let mut buf = [0u16; 1024];
+    let mut n = buf.len() as u32;
+    unsafe {
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
+        let ok = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
+        _ = CloseHandle(p);
+        if ok { from_wide(&buf) } else { String::new() }
     }
 }
 

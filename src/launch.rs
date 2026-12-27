@@ -4,8 +4,7 @@
 //! fail with "Class not registered", so desktop programs are started from their own shortcut
 //! or program file and AppsFolder is only the last resort.
 
-use crate::core::fill_command;
-use crate::index::App;
+use crate::core::{fill_command, App};
 use crate::util::*;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -16,11 +15,34 @@ use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+/// Whether Explorer's own taskbar is there. Ours, while it stands in, doesn't count.
 pub fn explorer_running() -> bool {
-    unsafe { FindWindowW(w!("Shell_TrayWnd"), None).is_ok_and(|h| !h.is_invalid()) }
+    #[cfg(debug_assertions)]
+    if std::env::var_os("EXPLORER_RUST_PRETEND_CLOSED").is_some() {
+        return false;
+    }
+    let mut last = None;
+    while let Ok(h) = unsafe { FindWindowExW(None, last, w!("Shell_TrayWnd"), None) } {
+        if h.is_invalid() {
+            break;
+        }
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        if process_path(pid).to_ascii_lowercase().ends_with("\\explorer.exe") {
+            return true;
+        }
+        last = Some(h);
+    }
+    false
 }
 
 pub fn start_explorer() {
+    // Our stand-in taskbar and desktop must be gone first, or Explorer may think it is already running.
+    unsafe {
+        if let Ok(h) = FindWindowW(crate::bar::CLASS, None) {
+            _ = SendMessageTimeoutW(h, crate::bar::STEP_ASIDE, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 3000, None);
+        }
+    }
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
     if let Err(e) = std::process::Command::new(PathBuf::from(root).join("explorer.exe")).spawn() {
         message(None, &format!("Windows Explorer didn't start.\n\n{e}"), MB_ICONWARNING);

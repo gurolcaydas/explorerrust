@@ -1,7 +1,8 @@
 # ExplorerRust
 
 A small Windows 10 shell written in Rust: taskbar, search and file manager in one program.
-It runs beside Explorer and does not change any Windows setting.
+It runs beside Explorer and does not register itself as the Windows shell.
+Your own choices are kept in `%APPDATA%\ExplorerRust\settings.txt`.
 
 | Start it with | What you get |
 |---|---|
@@ -10,9 +11,18 @@ It runs beside Explorer and does not change any Windows setting.
 | `explorer-rust.exe --files [folder]` | Only the file manager |
 
 To stop it, right-click the start button and choose **Quit ExplorerRust**.
-To remove it, delete the file. If it ever crashes, the reason is in `%LOCALAPPDATA%\ExplorerRust\crash.log`.
+To remove it, delete the file and that settings folder. If it ever crashes, the reason is in `%LOCALAPPDATA%\ExplorerRust\crash.log`.
+
+## What is on the taskbar
+
+One bar per monitor, with pinned apps, open windows with live previews, tray icons (while Explorer is closed), network,
+volume, battery and clock. Right-click a window button or an app in search to pin it. Choose the theme, colour, position
+and everything else under **ExplorerRust settings** in the start button's right-click menu.
 
 ## With Explorer closed
+
+After about four seconds without Explorer, this program shows tray icons and the desktop (wallpaper and icons) itself.
+It hands them back as soon as Explorer returns.
 
 Normal programs start without Explorer. Store apps and Windows settings need it, because Windows itself runs them
 through Explorer. Right-click the start button and choose **Start Windows Explorer** to bring it back.
@@ -21,16 +31,17 @@ If the screen is ever empty: `Ctrl+Shift+Esc`, then File, Run new task, `explore
 
 ## Keys
 
-- Anywhere: `Ctrl+Alt+Space` opens search
-- Search: `Enter` opens, `Ctrl+Enter` shows the file in its folder, `Esc` closes
+- Anywhere: the Windows key or `Ctrl+Alt+Space` opens search, `Ctrl+Alt+V` opens the clipboard history
+- With Explorer closed: `Win+E` files, `Win+R` search, `Win+D` desktop
+- Search: `Enter` opens, `Ctrl+Enter` shows the file in its folder, `Esc` closes. Sums work too: `12,5*4+10%`
 - Taskbar: click switches or minimizes, middle-click closes, right-click shows a menu
 - Files: `Backspace` back, `Alt+Up` up, `Ctrl+L` address, `Ctrl+F` filter (then `Enter` searches subfolders),
   `F2` rename, `Del` recycle, `Shift+Del` delete for good, `Ctrl+Shift+N` new folder, `Ctrl+H` hidden files
 
 ## Not there yet
 
-Tray icons, volume, pinned apps, the desktop itself, taskbars on extra monitors, thumbnails, moving files by dragging
-(dragging copies), and paths longer than 259 characters for copy, move and delete.
+Tabs, thumbnails and a preview pane in the file manager, moving files by dragging (dragging copies), and paths longer than
+259 characters for copy, move and delete.
 
 ## Build
 

@@ -237,6 +237,238 @@ pub fn sort_entries(v: &mut [Entry], key: SortKey, descending: bool) {
     });
 }
 
+/// Everything the person can change, kept as plain "name=value" lines.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub light: bool,
+    /// 0xRRGGBB
+    pub accent: u32,
+    pub bottom: bool,
+    pub win_key: bool,
+    pub all_monitors: bool,
+    pub own_windows: bool,
+    pub previews: bool,
+    pub desktop: bool,
+    pub desktop_icons: bool,
+    pub clipboard: bool,
+    pub thumbnails: bool,
+    pub preview_pane: bool,
+    pub pins: Vec<App>,
+}
+
+/// An app as the launcher and the taskbar know it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct App {
+    pub name: String,
+    pub folded: String,
+    /// Something the shell can both open and draw an icon for.
+    pub target: String,
+    /// Its Start menu shortcut, when exactly one has this name.
+    pub shortcut: Option<String>,
+    /// The program file and arguments behind it. Store apps have none.
+    pub program: Option<(String, String)>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            light: false, accent: 0xE2703E, bottom: false, win_key: true, all_monitors: true, own_windows: true,
+            previews: true, desktop: true, desktop_icons: true, clipboard: true, thumbnails: false,
+            preview_pane: false, pins: Vec::new(),
+        }
+    }
+}
+
+impl Settings {
+    fn flags(&mut self) -> [(&'static str, &mut bool); 11] {
+        [
+            ("light", &mut self.light), ("bottom", &mut self.bottom), ("win_key", &mut self.win_key),
+            ("all_monitors", &mut self.all_monitors), ("own_windows", &mut self.own_windows),
+            ("previews", &mut self.previews), ("desktop", &mut self.desktop),
+            ("desktop_icons", &mut self.desktop_icons), ("clipboard", &mut self.clipboard),
+            ("thumbnails", &mut self.thumbnails), ("preview_pane", &mut self.preview_pane),
+        ]
+    }
+
+    /// Unknown or damaged lines are skipped, so an old or edited file never stops the program.
+    pub fn parse(text: &str) -> Settings {
+        let mut s = Settings::default();
+        for (name, value) in text.lines().filter_map(|l| l.split_once('=')) {
+            let (name, raw, value) = (name.trim(), value, value.trim());
+            let mut known = false;
+            for (_, flag) in s.flags().into_iter().filter(|f| f.0 == name) {
+                *flag = value == "1";
+                known = true;
+            }
+            if known {
+                continue;
+            }
+            if name == "accent" {
+                s.accent = u32::from_str_radix(value, 16).ok().filter(|v| *v <= 0xFF_FFFF).unwrap_or(s.accent);
+            } else if name == "pin" {
+                let p: Vec<&str> = raw.split('\t').collect();
+                if let [name, target, shortcut, exe, args] = p[..] {
+                    let some = |v: &str| (!v.is_empty()).then(|| v.to_string());
+                    s.pins.push(App {
+                        name: name.into(), folded: fold(name), target: target.into(), shortcut: some(shortcut),
+                        program: some(exe).map(|e| (e, args.to_string())),
+                    });
+                }
+            }
+        }
+        s
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut copy = self.clone();
+        let mut out: String = copy.flags().into_iter().map(|(n, v)| format!("{n}={}\n", *v as u8)).collect();
+        out += &format!("accent={:06X}\n", self.accent);
+        for p in &self.pins {
+            let (exe, args) = p.program.clone().unwrap_or_default();
+            out += &format!("pin={}\t{}\t{}\t{exe}\t{args}\n", p.name, p.target, p.shortcut.as_deref().unwrap_or(""));
+        }
+        out
+    }
+}
+
+/// One tray icon request, as programs send it to the taskbar.
+#[derive(Debug, Default, PartialEq)]
+pub struct TrayRequest {
+    pub action: u32,
+    pub window: u32,
+    pub id: u32,
+    pub guid: Option<[u8; 16]>,
+    pub callback: Option<u32>,
+    pub icon: Option<u32>,
+    pub tip: Option<String>,
+    pub hidden: Option<bool>,
+    pub balloon: Option<(String, String)>,
+    pub version: u32,
+}
+
+/// Reads the message behind Shell_NotifyIcon. Window and icon handles are 32 bits wide in it
+/// even on 64-bit Windows, and older programs send a shorter version.
+pub fn parse_tray(b: &[u8]) -> Option<TrayRequest> {
+    let n = |at: usize| b.get(at..at + 4).map(|v| u32::from_le_bytes(v.try_into().unwrap()));
+    let s = |at: usize, chars: usize| {
+        let end = (at + chars * 2).min(b.len());
+        let v: Vec<u16> = b.get(at..end)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        Some(String::from_utf16_lossy(&v[..v.iter().position(|c| *c == 0).unwrap_or(v.len())]))
+    };
+    if n(0)? != 0x3475_3423 {
+        return None;
+    }
+    let flags = n(20)?;
+    let on = |bit: u32| flags & bit != 0;
+    Some(TrayRequest {
+        action: n(4)?,
+        window: n(12)?,
+        id: n(16)?,
+        callback: on(1).then(|| n(24)).flatten(),
+        icon: on(2).then(|| n(28)).flatten(),
+        tip: if on(4) { s(32, 128) } else { None },
+        hidden: if on(8) && n(292).is_some_and(|m| m & 1 != 0) { n(288).map(|v| v & 1 != 0) } else { None },
+        balloon: if on(16) { s(812, 64).zip(s(296, 256)) } else { None },
+        version: n(808).unwrap_or(0),
+        guid: if on(32) { b.get(944..960).map(|v| v.try_into().unwrap()) } else { None },
+    })
+}
+
+/// Works out sums typed into search: "12,5*4", "(3+4)^2", "200+18%".
+/// None when the text isn't a sum. Comma and dot both work as the decimal sign.
+pub fn calculate(text: &str) -> Option<String> {
+    let has_operator = text.trim_start_matches(['-', ' ']).contains(['+', '-', '*', '/', '^', '%', '\u{d7}', '\u{f7}']);
+    if !has_operator || !text.contains(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let mut p = Sum { s: text.chars().filter(|c| !c.is_whitespace()).collect(), at: 0, depth: 0 };
+    let v = p.add()?;
+    if p.at != p.s.len() || !v.is_finite() {
+        return None;
+    }
+    let mut out = if v != 0.0 && !(1e-9..1e15).contains(&v.abs()) { format!("{v:e}") } else { format!("{v:.10}") };
+    if out.contains('.') && !out.contains('e') {
+        out.truncate(out.trim_end_matches('0').trim_end_matches('.').len());
+    }
+    if out == "-0" {
+        out = "0".into();
+    }
+    Some(if text.contains(',') { out.replace('.', ",") } else { out })
+}
+
+struct Sum {
+    s: Vec<char>,
+    at: usize,
+    depth: u32,
+}
+
+impl Sum {
+    fn eat(&mut self, any: &[char]) -> Option<char> {
+        let c = *self.s.get(self.at).filter(|c| any.contains(c))?;
+        self.at += 1;
+        Some(c)
+    }
+    fn add(&mut self) -> Option<f64> {
+        let mut v = self.multiply()?.0;
+        while let Some(op) = self.eat(&['+', '-']) {
+            let (mut r, percent) = self.multiply()?;
+            if percent {
+                r *= v; // "200+18%" adds 18% of 200
+            }
+            v = if op == '+' { v + r } else { v - r };
+        }
+        Some(v)
+    }
+    /// The value, and whether it is a lone percentage.
+    fn multiply(&mut self) -> Option<(f64, bool)> {
+        let (mut v, mut percent) = self.sign()?;
+        while let Some(op) = self.eat(&['*', '/', 'x', '\u{d7}', '\u{f7}']) {
+            let r = self.sign()?.0;
+            v = if matches!(op, '/' | '\u{f7}') { v / r } else { v * r };
+            percent = false;
+        }
+        Some((v, percent))
+    }
+    fn sign(&mut self) -> Option<(f64, bool)> {
+        match self.eat(&['-', '+']) {
+            Some(c) => {
+                self.depth += 1;
+                let r = if self.depth > 60 { None } else { self.sign() };
+                self.depth -= 1;
+                r.map(|(v, p)| (if c == '-' { -v } else { v }, p))
+            }
+            None => self.power(),
+        }
+    }
+    fn power(&mut self) -> Option<(f64, bool)> {
+        let mut v = self.number()?;
+        let percent = self.eat(&['%']).is_some();
+        if percent {
+            v /= 100.0;
+        }
+        if self.eat(&['^']).is_some() {
+            self.depth += 1;
+            let r = if self.depth > 60 { None } else { self.sign() };
+            self.depth -= 1;
+            return Some((v.powf(r?.0), false));
+        }
+        Some((v, percent))
+    }
+    fn number(&mut self) -> Option<f64> {
+        if self.eat(&['(']).is_some() {
+            self.depth += 1;
+            let v = if self.depth > 60 { None } else { self.add() }?;
+            self.depth -= 1;
+            return self.eat(&[')']).map(|_| v);
+        }
+        let from = self.at;
+        while self.s.get(self.at).is_some_and(|c| c.is_ascii_digit() || matches!(c, '.' | ',')) {
+            self.at += 1;
+        }
+        self.s[from..self.at].iter().collect::<String>().replace(',', ".").parse().ok()
+    }
+}
+
 /// A compact file-name index. Each item stores only its own name and its parent.
 #[derive(Default)]
 pub struct FileIndex {
@@ -369,6 +601,64 @@ mod tests {
         assert_eq!(split_command("notepad a b.txt"), ("notepad", "a b.txt"));
         assert_eq!(split_command("\"C:\\My App\\x.exe\" /s"), ("C:\\My App\\x.exe", "/s"));
         assert_eq!(split_command("cmd"), ("cmd", ""));
+    }
+
+    #[test]
+    fn sums() {
+        let c = |t: &str| calculate(t);
+        let is = |t, v: &str| assert_eq!(calculate(t).as_deref(), Some(v), "{t}");
+        is("2+3*4", "14");
+        is("(2+3)*4", "20");
+        is("12,5*4", "50");
+        is("10/4", "2.5");
+        is("1,1+2,2", "3,3");
+        is("0.1+0.2", "0.3");
+        is("200+18%", "236");
+        is("200-10%", "180");
+        is("200*10%", "20");
+        is("2^3^2", "512");
+        is("-2^2", "-4");
+        is("-3+5", "2");
+        is("5 - -2", "7");
+        for no in ["12", "-12", "report-2024", "1/0", "2+", "(2+3", "1.2.3+1", "a+b", "", "2024-", "C:/x"] {
+            assert_eq!(c(no), None, "{no}");
+        }
+        assert_eq!(c(&"(".repeat(5000)), None);
+        assert_eq!(c(&format!("1{}1", "-".repeat(5000))), None);
+    }
+
+    #[test]
+    fn settings_survive_a_round_trip() {
+        let pin = App {
+            name: "Not Defteri".into(), folded: fold("Not Defteri"), target: "shell:AppsFolder\\x".into(),
+            shortcut: None, program: Some(("C:\\n.exe".into(), String::new())),
+        };
+        let s = Settings { light: true, accent: 0x0078D4, win_key: false, pins: vec![pin.clone(), App { program: None, ..pin }], ..Default::default() };
+        assert_eq!(Settings::parse(&s.to_text()), s);
+        assert_eq!(Settings::parse("junk\naccent=zzz\npin=broken\n=\nfuture=1"), Settings::default());
+    }
+
+    #[test]
+    fn tray_requests() {
+        let mut b = vec![0u8; 964];
+        let mut put = |at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put(0, 0x3475_3423);
+        put(4, 1);
+        put(8, 956);
+        put(12, 0x1234);
+        put(16, 7);
+        put(20, 1 | 2 | 4 | 8);
+        put(24, 0x8001);
+        put(28, 0x55);
+        put(288, 1);
+        put(292, 1);
+        put(32, 'S' as u32 | ('e' as u32) << 16);
+        let r = parse_tray(&b).unwrap();
+        assert_eq!((r.action, r.window, r.id, r.callback, r.icon), (1, 0x1234, 7, Some(0x8001), Some(0x55)));
+        assert_eq!((r.tip.as_deref(), r.hidden, r.guid, r.balloon), (Some("Se"), Some(true), None, None));
+        assert!(parse_tray(&b[..40]).is_some());
+        assert!(parse_tray(&b[..10]).is_none());
+        assert!(parse_tray(&[0; 964]).is_none());
     }
 
     #[test]

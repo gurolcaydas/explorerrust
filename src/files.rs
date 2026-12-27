@@ -135,9 +135,9 @@ pub fn run(start: Option<PathBuf>) {
         _ = SetWindowTheme(list, w!("DarkMode_Explorer"), None);
         _ = SetWindowTheme(HWND(send(list, LVM_GETHEADER, 0, 0) as *mut _), w!("DarkMode_ItemsView"), None);
         for m in [LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR] {
-            send(list, m, 0, BG.0 as isize);
+            send(list, m, 0, bg().0 as isize);
         }
-        send(list, LVM_SETTEXTCOLOR, 0, TEXT.0 as isize);
+        send(list, LVM_SETTEXTCOLOR, 0, ink().0 as isize);
         let mut info = SHFILEINFOW::default();
         let images = SHGetFileInfoW(
             w!("folder"), FILE_ATTRIBUTE_DIRECTORY, Some(&mut info), size_of::<SHFILEINFOW>() as u32,
@@ -964,10 +964,10 @@ fn spots(f: &Files) -> Vec<(Spot, RECT)> {
 
 fn draw(f: &Files, dc: HDC, r: RECT) {
     let s = |v| scale(f.hwnd, v);
-    fill(dc, &r, PANEL);
+    fill(dc, &r, panel());
     let filter = s(230);
-    round(dc, &RECT { left: s(132), top: s(9), right: r.right - filter - s(20), bottom: s(42) }, s(8), FIELD);
-    round(dc, &RECT { left: r.right - filter - s(12), top: s(9), right: r.right - s(10), bottom: s(42) }, s(8), FIELD);
+    round(dc, &RECT { left: s(132), top: s(9), right: r.right - filter - s(20), bottom: s(42) }, s(8), field());
+    round(dc, &RECT { left: r.right - filter - s(12), top: s(9), right: r.right - s(10), bottom: s(42) }, s(8), field());
     let places = f.places.borrow();
     let here = f.path.borrow();
     for (spot, r) in spots(f) {
@@ -976,20 +976,20 @@ fn draw(f: &Files, dc: HDC, r: RECT) {
             let p = &places[i];
             let on = p.path == *here;
             if on || hot {
-                round(dc, &r, s(8), if on { SELECTED } else { HOVER });
+                round(dc, &r, s(8), if on { chosen() } else { hover() });
             }
             let mid = (r.top + r.bottom - s(16)) / 2;
             if p.icon.is_invalid() {
-                round(dc, &rect(r.left + s(10), mid + s(2), s(16), s(12)), s(3), ACCENT);
+                round(dc, &rect(r.left + s(10), mid + s(2), s(16), s(12)), s(3), accent());
             } else {
                 unsafe { _ = DrawIconEx(dc, r.left + s(10), mid, p.icon, s(16), s(16), 0, None, DI_NORMAL) };
             }
             let label = RECT { left: r.left + s(36), right: r.right - s(6), bottom: r.bottom - if p.used.is_some() { s(5) } else { 0 }, ..r };
-            text(dc, f.font.get(), &p.name, label, TEXT, DT_LEFT);
+            text(dc, f.font.get(), &p.name, label, ink(), DT_LEFT);
             if let Some(u) = p.used {
                 let track = rect(r.left + s(36), r.bottom - s(6), s(130), s(3));
-                fill(dc, &track, LINE);
-                fill(dc, &RECT { right: track.left + (s(130) as f64 * u) as i32, ..track }, if u > 0.9 { rgb(220, 60, 60) } else { MUTED });
+                fill(dc, &track, line());
+                fill(dc, &RECT { right: track.left + (s(130) as f64 * u) as i32, ..track }, if u > 0.9 { rgb(220, 60, 60) } else { muted() });
             }
         } else {
             let (label, on) = match spot {
@@ -998,9 +998,9 @@ fn draw(f: &Files, dc: HDC, r: RECT) {
                 _ => ("\u{2191}", !here.as_os_str().is_empty()),
             };
             if hot && on {
-                round(dc, &r, s(8), HOVER);
+                round(dc, &r, s(8), hover());
             }
-            text(dc, f.font.get(), label, r, if on { TEXT } else { LINE }, DT_CENTER);
+            text(dc, f.font.get(), label, r, if on { ink() } else { line() }, DT_CENTER);
         }
     }
     drop((places, here));
@@ -1037,7 +1037,7 @@ fn draw(f: &Files, dc: HDC, r: RECT) {
         status += &format!("   \u{00b7}   {note}");
     }
     let foot = RECT { left: s(SIDE) + s(10), top: r.bottom - s(FOOT), right: r.right - s(10), bottom: r.bottom };
-    text(dc, f.small.get(), &status, foot, MUTED, DT_LEFT);
+    text(dc, f.small.get(), &status, foot, muted(), DT_LEFT);
 }
 
 fn redraw_status(f: &Files) {
@@ -1173,7 +1173,7 @@ fn notify(lp: LPARAM) -> LRESULT {
                         let items = f.items.borrow();
                         f.view.borrow().get(d.nmcd.dwItemSpec).and_then(|&i| items.get(i)).is_some_and(|e| e.hidden)
                     });
-                    d.clrText = if dim { MUTED } else { TEXT };
+                    d.clrText = if dim { muted() } else { ink() };
                 }
             }
             _ => {}
@@ -1196,21 +1196,21 @@ extern "system" fn list_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _: usize, 
             let d = &*(lp.0 as *const NMCUSTOMDRAW);
             if d.hdr.code == NM_CUSTOMDRAW && d.hdr.hwndFrom.0 as isize == send(h, LVM_GETHEADER, 0, 0) {
                 if d.dwDrawStage == CDDS_PREPAINT {
-                    fill(d.hdc, &client(d.hdr.hwndFrom), PANEL);
+                    fill(d.hdc, &client(d.hdr.hwndFrom), panel());
                     return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
                 }
                 if d.dwDrawStage == CDDS_ITEMPREPAINT {
                     let i = d.dwItemSpec;
                     let s = |v| scale(h, v);
-                    fill(d.hdc, &d.rc, if d.uItemState.contains(CDIS_SELECTED) { HOVER } else { PANEL });
-                    fill(d.hdc, &RECT { left: d.rc.right - 1, ..d.rc }, LINE);
+                    fill(d.hdc, &d.rc, if d.uItemState.contains(CDIS_SELECTED) { hover() } else { panel() });
+                    fill(d.hdc, &RECT { left: d.rc.right - 1, ..d.rc }, line());
                     with(|f| {
                         let (k, desc) = f.sort.get();
                         let on = [SortKey::Name, SortKey::Modified, SortKey::Kind, SortKey::Size].get(i) == Some(&k);
                         let arrow = if !on { "" } else if desc { "  \u{2193}" } else { "  \u{2191}" };
                         let r = RECT { left: d.rc.left + s(8), right: d.rc.right - s(8), ..d.rc };
                         let label = format!("{}{arrow}", COLUMNS.get(i).map_or("", |c| c.0));
-                        text(d.hdc, f.small.get(), &label, r, MUTED, if i == 3 { DT_RIGHT } else { DT_LEFT });
+                        text(d.hdc, f.small.get(), &label, r, muted(), if i == 3 { DT_RIGHT } else { DT_LEFT });
                     });
                     return LRESULT(CDRF_SKIPDEFAULT as isize);
                 }
@@ -1252,9 +1252,9 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             WM_SETFOCUS => with(|f| _ = SetFocus(Some(f.list))),
             WM_CTLCOLOREDIT => {
                 let dc = HDC(wp.0 as *mut _);
-                SetTextColor(dc, TEXT);
-                SetBkColor(dc, FIELD);
-                SetDCBrushColor(dc, FIELD);
+                SetTextColor(dc, ink());
+                SetBkColor(dc, field());
+                SetDCBrushColor(dc, field());
                 return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
             }
             WM_COMMAND if (wp.0 >> 16) as u32 == EN_CHANGE && with(|f| lp.0 == raw(f.filter)) => {

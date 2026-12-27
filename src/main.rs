@@ -16,6 +16,20 @@ mod launcher;
 #[cfg(windows)]
 mod shellops;
 #[cfg(windows)]
+mod desktop;
+#[cfg(windows)]
+mod keys;
+#[cfg(windows)]
+mod popup;
+#[cfg(windows)]
+mod settings;
+#[cfg(windows)]
+mod settings_ui;
+#[cfg(windows)]
+mod status;
+#[cfg(windows)]
+mod tray;
+#[cfg(windows)]
 mod util;
 
 #[cfg(not(windows))]
@@ -28,6 +42,7 @@ fn main() {
     use windows::Win32::System::Ole::OleInitialize;
     log_crashes();
     unsafe { _ = OleInitialize(None) };
+    settings::load();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.first().and_then(|a| a.to_str()) {
         Some("--files") => files::run(args.get(1).map(Into::into)),

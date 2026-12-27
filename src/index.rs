@@ -1,6 +1,6 @@
 //! Finds installed apps and keeps a list of file names for instant search.
 
-use crate::core::{fold, FileIndex, NO_PARENT};
+use crate::core::{fold, App, FileIndex, NO_PARENT};
 use crate::util::*;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -11,18 +11,6 @@ use windows::Win32::Storage::EnhancedStorage::{PKEY_Link_Arguments, PKEY_Link_Ta
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::*;
-
-#[derive(Clone)]
-pub struct App {
-    pub name: String,
-    pub folded: String,
-    /// Something the shell can both open and draw an icon for.
-    pub target: String,
-    /// Its Start menu shortcut, when exactly one has this name.
-    pub shortcut: Option<String>,
-    /// The program file and arguments behind it. Store apps have none.
-    pub program: Option<(String, String)>,
-}
 
 /// Apps from the Start menu, including Store apps, in name order.
 pub fn find_apps() -> Vec<App> {
