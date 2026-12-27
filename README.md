@@ -35,13 +35,15 @@ If the screen is ever empty: `Ctrl+Shift+Esc`, then File, Run new task, `explore
 - With Explorer closed: `Win+E` files, `Win+R` search, `Win+D` desktop
 - Search: `Enter` opens, `Ctrl+Enter` shows the file in its folder, `Esc` closes. Sums work too: `12,5*4+10%`
 - Taskbar: click switches or minimizes, middle-click closes, right-click shows a menu
-- Files: `Backspace` back, `Alt+Up` up, `Ctrl+L` address, `Ctrl+F` filter (then `Enter` searches subfolders),
+- Files: `Ctrl+T` new tab, `Ctrl+W` close tab, `Ctrl+Tab` next tab (middle-click a folder for a new tab), `Alt+P` preview,
+  `Backspace` back, `Alt+Up` up, `Ctrl+L` address, `Ctrl+F` filter (then `Enter` searches subfolders),
   `F2` rename, `Del` recycle, `Shift+Del` delete for good, `Ctrl+Shift+N` new folder, `Ctrl+H` hidden files
 
-## Not there yet
+## Moving files
 
-Tabs, thumbnails and a preview pane in the file manager, moving files by dragging (dragging copies), and paths longer than
-259 characters for copy, move and delete.
+Dragging moves files on the same disk and copies them to another one. `Ctrl` always copies, `Shift` always moves. Files can
+be dropped on folders, tabs and the places on the left. Paths longer than 259 characters work too, without the Recycle Bin
+and without a progress window, and an existing file is never replaced there.
 
 ## Build
 

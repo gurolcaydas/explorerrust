@@ -1,6 +1,6 @@
 [package]
 name = "explorer-rust"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "A small Windows shell in Rust: taskbar, launcher, search and file manager"
 
@@ -17,6 +17,10 @@ features = [
   "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_WiFi", "Win32_Networking_WinSock",
   "Win32_Security_ExtensibleAuthenticationProtocol", "Win32_Graphics_GdiPlus",
 ]
+
+# The "implement" macro writes code that names this crate.
+[target.'cfg(windows)'.dependencies.windows-core]
+version = "0.101"
 
 [build-dependencies]
 winresource = "0.1"

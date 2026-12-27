@@ -244,6 +244,9 @@ pub fn shade(dc: HDC, r: &RECT, c: COLORREF, alpha: u8) {
 
 /// Draws a 32-bit bitmap with transparency, scaled into a square.
 pub fn draw_bitmap(dc: HDC, bmp: HBITMAP, x: i32, y: i32, size: i32) {
+    blend(dc, bmp, &rect(x, y, size, size));
+}
+fn blend(dc: HDC, bmp: HBITMAP, r: &RECT) {
     unsafe {
         let mut info = BITMAP::default();
         if GetObjectW(bmp.into(), size_of::<BITMAP>() as i32, Some(&mut info as *mut _ as *mut _)) == 0 {
@@ -251,10 +254,11 @@ pub fn draw_bitmap(dc: HDC, bmp: HBITMAP, x: i32, y: i32, size: i32) {
         }
         let mem = CreateCompatibleDC(Some(dc));
         let old = SelectObject(mem, bmp.into());
+        SetStretchBltMode(dc, HALFTONE);
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        _ = AlphaBlend(dc, x, y, size, size, mem, 0, 0, info.bmWidth, info.bmHeight.abs(), blend);
+        _ = AlphaBlend(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, mem, 0, 0, info.bmWidth, info.bmHeight.abs(), blend);
         SelectObject(mem, old);
         _ = DeleteDC(mem);
     }
@@ -342,8 +346,11 @@ pub struct ShellInfo {
 pub fn shell_info(path: &Path, is_dir: bool, real: bool) -> ShellInfo {
     let mut i = SHFILEINFOW::default();
     let mut f = SHGFI_DISPLAYNAME | SHGFI_TYPENAME | SHGFI_SYSICONINDEX | SHGFI_SMALLICON;
+    let mut path = path;
     if !real {
         f |= SHGFI_USEFILEATTRIBUTES;
+        // Only the name matters then, and a very long path would fail.
+        path = path.file_name().map_or(path, Path::new);
     }
     let attr = if is_dir { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL };
     unsafe { SHGetFileInfoW(w(path).p(), attr, Some(&mut i), size_of::<SHFILEINFOW>() as u32, f) };
@@ -377,8 +384,121 @@ pub fn file_icon(path: &str) -> HICON {
 pub fn item_bitmap(parsing_name: &str, px: i32) -> Option<HBITMAP> {
     unsafe {
         let f: IShellItemImageFactory = SHCreateItemFromParsingName(w(parsing_name).p(), None).ok()?;
-        f.GetImage(SIZE { cx: px, cy: px }, SIIGBF_ICONONLY).ok()
+        f.GetImage(SIZE { cx: px, cy: px }, SIIGBF_ICONONLY).ok().and_then(usable)
     }
+    .or_else(|| {
+        let i = file_icon(parsing_name);
+        let b = icon_bitmap(i, px);
+        unsafe { _ = DestroyIcon(i) };
+        b
+    })
+}
+
+/// A small picture of a file's contents, or its icon when it has none.
+pub fn thumbnail(path: &Path, px: i32) -> Option<HBITMAP> {
+    let picture = unsafe {
+        SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(w(path).p(), None)
+            .and_then(|f| f.GetImage(SIZE { cx: px, cy: px }, SIIGBF_RESIZETOFIT))
+    };
+    picture.ok().and_then(usable).or_else(|| item_bitmap(&path.to_string_lossy(), px.min(64)))
+}
+
+fn header(cx: i32, cy: i32) -> BITMAPINFO {
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: cx, biHeight: -cy, biPlanes: 1, biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// Some pictures come without transparency information, which would draw them as ghosts, and some come empty.
+fn usable(b: HBITMAP) -> Option<HBITMAP> {
+    unsafe {
+        let mut m = BITMAP::default();
+        GetObjectW(b.into(), size_of::<BITMAP>() as i32, Some(&mut m as *mut _ as *mut _));
+        let (cx, cy) = (m.bmWidth, m.bmHeight.abs());
+        let mut px = vec![0u32; (cx * cy).max(0) as usize];
+        let dc = CreateCompatibleDC(None);
+        GetDIBits(dc, b, 0, cy as u32, Some(px.as_mut_ptr() as *mut _), &mut header(cx, cy), DIB_RGB_COLORS);
+        _ = DeleteDC(dc);
+        if px.iter().any(|p| p >> 24 != 0) {
+            return Some(b);
+        }
+        _ = DeleteObject(b.into());
+        if px.iter().all(|p| *p == 0) {
+            return None;
+        }
+        px.iter_mut().for_each(|p| *p |= 0xff00_0000);
+        let (new, bits) = blank_bitmap(cx, cy)?;
+        std::ptr::copy_nonoverlapping(px.as_ptr(), bits, px.len());
+        Some(new)
+    }
+}
+
+/// A transparent bitmap and its pixels.
+fn blank_bitmap(cx: i32, cy: i32) -> Option<(HBITMAP, *mut u32)> {
+    let mut bits = std::ptr::null_mut();
+    let b = unsafe { CreateDIBSection(None, &header(cx, cy), DIB_RGB_COLORS, &mut bits, None, 0) }.ok()?;
+    (!bits.is_null()).then_some((b, bits as *mut u32))
+}
+
+fn icon_bitmap(i: HICON, px: i32) -> Option<HBITMAP> {
+    if i.is_invalid() {
+        return None;
+    }
+    unsafe {
+        let (b, bits) = blank_bitmap(px, px)?;
+        let dc = CreateCompatibleDC(None);
+        let old = SelectObject(dc, b.into());
+        _ = DrawIconEx(dc, 0, 0, i, px, px, 0, None, DI_NORMAL);
+        _ = GdiFlush();
+        SelectObject(dc, old);
+        _ = DeleteDC(dc);
+        // Old icons have a mask instead of transparency.
+        let v = std::slice::from_raw_parts_mut(bits, (px * px) as usize);
+        if v.iter().all(|p| p >> 24 == 0) {
+            v.iter_mut().filter(|p| **p != 0).for_each(|p| *p |= 0xff00_0000);
+        }
+        Some(b)
+    }
+}
+
+/// Draws a picture in the middle of a space, made smaller if it has to be.
+pub fn draw_fit(dc: HDC, bmp: HBITMAP, r: &RECT) {
+    let mut m = BITMAP::default();
+    if unsafe { GetObjectW(bmp.into(), size_of::<BITMAP>() as i32, Some(&mut m as *mut _ as *mut _)) } == 0 {
+        return;
+    }
+    let (cx, cy) = (m.bmWidth.max(1), m.bmHeight.abs().max(1));
+    let (sx, sy) = (r.right - r.left, r.bottom - r.top);
+    let k = (sx as f64 / cx as f64).min(sy as f64 / cy as f64).min(1.0);
+    let (tx, ty) = (((cx as f64 * k) as i32).max(1), ((cy as f64 * k) as i32).max(1));
+    blend(dc, bmp, &rect(r.left + (sx - tx) / 2, r.top + (sy - ty) / 2, tx, ty));
+}
+
+/// Windows needs this form for paths longer than 259 characters.
+pub fn long(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if s.encode_utf16().count() < 248 || s.starts_with("\\\\?\\") {
+        p.to_path_buf()
+    } else if let Some(share) = s.strip_prefix("\\\\") {
+        PathBuf::from(format!("\\\\?\\UNC\\{share}"))
+    } else {
+        PathBuf::from(format!("\\\\?\\{s}"))
+    }
+}
+
+/// The old 8.3 name of a long path, for programs that can't open the long one.
+pub fn short_path(p: &Path) -> PathBuf {
+    let mut b = vec![0u16; 4096];
+    let n = unsafe { GetShortPathNameW(w(long(p)).p(), Some(&mut b)) } as usize;
+    if n == 0 || n >= b.len() {
+        return p.to_path_buf();
+    }
+    let s = from_wide(&b);
+    PathBuf::from(s.strip_prefix("\\\\?\\").unwrap_or(&s))
 }
 
 pub fn process_path(pid: u32) -> String {

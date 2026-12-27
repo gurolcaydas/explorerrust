@@ -6,6 +6,8 @@ mod core;
 #[cfg(windows)]
 mod bar;
 #[cfg(windows)]
+mod drop;
+#[cfg(windows)]
 mod files;
 #[cfg(windows)]
 mod index;
@@ -19,6 +21,8 @@ mod shellops;
 mod desktop;
 #[cfg(windows)]
 mod keys;
+#[cfg(windows)]
+mod longops;
 #[cfg(windows)]
 mod popup;
 #[cfg(windows)]

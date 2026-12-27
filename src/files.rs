@@ -4,11 +4,12 @@ use crate::core::*;
 use crate::shellops::*;
 use crate::launch::open;
 use crate::util::*;
+use crate::{drop, settings};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -27,8 +28,17 @@ const CHANGED: u32 = WM_APP + 2;
 const FOUND: u32 = WM_APP + 3;
 const SELECT_STEM: u32 = WM_APP + 4;
 pub const OP_DONE: u32 = WM_APP + 5;
+const THUMB: u32 = WM_APP + 6;
+const PREVIEW: u32 = WM_APP + 7;
+const PREVIEW_TIMER: usize = 1;
 
+const TABS: i32 = 38;
 const BAR: i32 = 50;
+/// Where the list starts.
+const TOP: i32 = TABS + BAR;
+const PANE: i32 = 290;
+const THUMB_SIZE: i32 = 96;
+const MOST_TEXT: u64 = 48 * 1024;
 const SIDE: i32 = 210;
 const FOOT: i32 = 26;
 const PLACE: i32 = 32;
@@ -56,8 +66,46 @@ struct Found {
     done: bool,
 }
 
+/// A folder with its own history. The one in front lives in `Files` itself.
+#[derive(Clone)]
+struct Tab {
+    path: PathBuf,
+    back: Vec<PathBuf>,
+    forward: Vec<PathBuf>,
+    sort: (SortKey, bool),
+    selected: Vec<String>,
+}
+
+/// A request for one small picture, and later its answer.
+struct Thumb {
+    id: u64,
+    path: PathBuf,
+    modified: u64,
+    size: i32,
+    picture: isize,
+}
+
+/// What the pane on the right shows.
+#[derive(Default)]
+struct Preview {
+    id: u64,
+    entry: Option<Entry>,
+    picture: isize,
+    text: String,
+}
+impl Drop for Preview {
+    fn drop(&mut self) {
+        unsafe { _ = DeleteObject(HBITMAP(self.picture as *mut _).into()) };
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Spot {
+    Tab(usize),
+    CloseTab(usize),
+    NewTab,
+    Thumbnails,
+    Preview,
     Back,
     Forward,
     Up,
@@ -91,7 +139,17 @@ struct Files {
     images: RefCell<HashMap<String, i32>>,
     ops: Cell<usize>,
     closing: Cell<bool>,
-    dragging: Cell<bool>,
+    tabs: RefCell<Vec<Tab>>,
+    tab: Cell<usize>,
+    /// Places in the list of large pictures, by file and time of its last change.
+    thumbs: RefCell<HashMap<(PathBuf, u64), i32>>,
+    thumb_images: Cell<HIMAGELIST>,
+    thumb_id: Arc<AtomicU64>,
+    thumb_ask: mpsc::Sender<Thumb>,
+    preview: RefCell<Preview>,
+    preview_id: Arc<AtomicU64>,
+    /// The folder that files would go into if they were dropped now.
+    drop_to: RefCell<Option<PathBuf>>,
     menu: RefCell<Option<IContextMenu3>>,
 }
 
@@ -132,12 +190,6 @@ pub fn run(start: Option<PathBuf>) {
             list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0,
             (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP) as isize,
         );
-        _ = SetWindowTheme(list, w!("DarkMode_Explorer"), None);
-        _ = SetWindowTheme(HWND(send(list, LVM_GETHEADER, 0, 0) as *mut _), w!("DarkMode_ItemsView"), None);
-        for m in [LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR] {
-            send(list, m, 0, bg().0 as isize);
-        }
-        send(list, LVM_SETTEXTCOLOR, 0, ink().0 as isize);
         let mut info = SHFILEINFOW::default();
         let images = SHGetFileInfoW(
             w!("folder"), FILE_ATTRIBUTE_DIRECTORY, Some(&mut info), size_of::<SHFILEINFOW>() as u32,
@@ -153,7 +205,9 @@ pub fn run(start: Option<PathBuf>) {
             send(list, LVM_INSERTCOLUMNW, i, &c as *const _ as isize);
         }
         _ = SetWindowSubclass(list, Some(list_proc), 1, 0);
-        DragAcceptFiles(list, true);
+        let thumb_id = Arc::new(AtomicU64::new(1));
+        let (thumb_ask, questions) = mpsc::channel();
+        thumb_thread(raw(h), questions, thumb_id.clone());
 
         F.with(|f| {
             _ = f.set(Files {
@@ -163,12 +217,20 @@ pub fn run(start: Option<PathBuf>) {
                 show_hidden: Cell::new(false), searching: Cell::new(false), busy: Cell::new(false),
                 note: Default::default(), places: Default::default(), hover: Cell::new(None),
                 newest: Arc::new(AtomicU64::new(0)), select_next: Default::default(), rename_next: Cell::new(false),
-                images: Default::default(), ops: Cell::new(0), closing: Cell::new(false), dragging: Cell::new(false),
+                images: Default::default(), ops: Cell::new(0), closing: Cell::new(false),
+                tabs: RefCell::new(vec![Tab {
+                    path: PathBuf::new(), back: Vec::new(), forward: Vec::new(), sort: (SortKey::Name, false), selected: Vec::new(),
+                }]),
+                tab: Cell::new(0), thumbs: Default::default(), thumb_images: Default::default(), thumb_id, thumb_ask,
+                preview: Default::default(), preview_id: Default::default(), drop_to: Default::default(),
                 menu: Default::default(),
             });
         });
+        drop::accept(h, drop::Hooks { folder: drop_folder, show: show_drop, start: start_drop });
         place_window(h);
+        colors();
         with(set_fonts);
+        with(set_view);
         with(load_places);
         layout();
 
@@ -333,6 +395,7 @@ fn up() {
 }
 
 fn show(to: PathBuf) {
+    forget_thumbs();
     with(|f| {
         *f.path.borrow_mut() = to.clone();
         f.note.borrow_mut().clear();
@@ -369,7 +432,7 @@ fn reload() {
             } else {
                 unsafe {
                     FindFirstChangeNotificationW(
-                        w(&path).p(), false,
+                        w(long(&path)).p(), false,
                         FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE
                             | FILE_NOTIFY_CHANGE_LAST_WRITE,
                     )
@@ -399,7 +462,7 @@ fn post<T>(h: isize, m: u32, v: T) {
     let p = Box::into_raw(Box::new(v));
     unsafe {
         if PostMessageW(Some(hwnd(h)), m, WPARAM(0), LPARAM(p as isize)).is_err() {
-            drop(Box::from_raw(p));
+            drop_box(p);
         }
     }
 }
@@ -594,6 +657,374 @@ fn found(r: Found) {
     }
 }
 
+// ---- Tabs ----
+
+fn save_tab() {
+    let selected = selected_names();
+    with(|f| {
+        if let Some(t) = f.tabs.borrow_mut().get_mut(f.tab.get()) {
+            *t = Tab {
+                path: f.path.borrow().clone(), back: f.back.borrow().clone(), forward: f.forward.borrow().clone(),
+                sort: f.sort.get(), selected,
+            };
+        }
+    });
+}
+
+fn load_tab(i: usize) {
+    let to = with(|f| {
+        let t = f.tabs.borrow().get(i).cloned()?;
+        f.tab.set(i);
+        *f.back.borrow_mut() = t.back;
+        *f.forward.borrow_mut() = t.forward;
+        *f.select_next.borrow_mut() = t.selected;
+        f.sort.set(t.sort);
+        Some(t.path)
+    });
+    if let Some(to) = to {
+        show(to);
+        with(|f| unsafe { _ = SetFocus(Some(f.list)) });
+    }
+}
+
+fn switch_tab(i: usize) {
+    if with(|f| i != f.tab.get() && i < f.tabs.borrow().len()) {
+        save_tab();
+        load_tab(i);
+    }
+}
+
+fn new_tab(path: PathBuf, in_front: bool) {
+    let at = with(|f| {
+        let at = f.tab.get() + 1;
+        let t = Tab { path, back: Vec::new(), forward: Vec::new(), sort: f.sort.get(), selected: Vec::new() };
+        f.tabs.borrow_mut().insert(at, t);
+        redraw(f.hwnd);
+        at
+    });
+    if in_front {
+        switch_tab(at);
+    }
+}
+
+fn close_tab(i: usize) {
+    let (n, now) = with(|f| (f.tabs.borrow().len(), f.tab.get()));
+    if n < 2 {
+        return with(|f| unsafe { _ = PostMessageW(Some(f.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) });
+    }
+    with(|f| {
+        f.tabs.borrow_mut().remove(i);
+        redraw(f.hwnd);
+    });
+    if i == now {
+        load_tab(i.min(n - 2));
+    } else if i < now {
+        with(|f| f.tab.set(now - 1));
+    }
+}
+
+fn tab_name(p: &Path) -> String {
+    let name = file_name(p);
+    if !name.is_empty() { name } else if p.as_os_str().is_empty() { "This PC".into() } else { p.display().to_string() }
+}
+
+// ---- Looks ----
+
+fn colors() {
+    let light = theme().light;
+    with(|f| unsafe {
+        dark_frame(f.hwnd);
+        let header = HWND(send(f.list, LVM_GETHEADER, 0, 0) as *mut _);
+        _ = SetWindowTheme(f.list, if light { w!("Explorer") } else { w!("DarkMode_Explorer") }, None);
+        _ = SetWindowTheme(header, if light { w!("ItemsView") } else { w!("DarkMode_ItemsView") }, None);
+        for m in [LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR] {
+            send(f.list, m, 0, bg().0 as isize);
+        }
+        send(f.list, LVM_SETTEXTCOLOR, 0, ink().0 as isize);
+        for h in [f.hwnd, f.list, header, f.address, f.filter] {
+            redraw(h);
+        }
+    });
+}
+
+fn thumbs_on() -> bool {
+    settings::get().thumbnails
+}
+
+/// Switches between the list with columns and large pictures.
+fn set_view(f: &Files) {
+    let on = thumbs_on();
+    if on {
+        let s = |v| scale(f.hwnd, v);
+        unsafe {
+            let new = ImageList_Create(s(THUMB_SIZE), s(THUMB_SIZE), ILC_COLOR32, 64, 64);
+            let old = f.thumb_images.replace(new);
+            send(f.list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, new.0);
+            if !old.is_invalid() {
+                _ = ImageList_Destroy(Some(old));
+            }
+        }
+        f.thumbs.borrow_mut().clear();
+        add_picture(f, HBITMAP::default()); // the empty one, shown while waiting
+        send(f.list, LVM_SETICONSPACING, 0, (s(THUMB_SIZE + 32) | s(THUMB_SIZE + 48) << 16) as isize);
+    }
+    send(f.list, LVM_SETVIEW, if on { LV_VIEW_ICON } else { LV_VIEW_DETAILS } as usize, 0);
+    redraw(f.list);
+    redraw(f.hwnd);
+}
+
+fn settings_changed() {
+    let before = (thumbs_on(), settings::get().preview_pane);
+    settings::load();
+    apply_look(before);
+}
+fn apply_look((thumbs, pane): (bool, bool)) {
+    let now = settings::get();
+    colors();
+    if thumbs != now.thumbnails || now.thumbnails {
+        with(|f| _ = f.thumb_id.fetch_add(1, Relaxed));
+        with(set_view);
+    }
+    if thumbs != now.thumbnails || pane != now.preview_pane {
+        layout(); // columns only take a width while they show
+    }
+    if pane != now.preview_pane {
+        ask_preview();
+    }
+}
+fn toggle(change: impl FnOnce(&mut settings::Settings)) {
+    let before = (thumbs_on(), settings::get().preview_pane);
+    settings::change(change);
+    apply_look(before);
+}
+
+// ---- Small pictures ----
+
+fn forget_thumbs() {
+    with(|f| {
+        f.thumb_id.fetch_add(1, Relaxed);
+        f.thumbs.borrow_mut().clear();
+        unsafe { _ = ImageList_SetImageCount(f.thumb_images.get(), 1) };
+    });
+}
+
+/// Makes the pictures one by one, the last one asked for first: that is what is on screen now.
+fn thumb_thread(h: isize, questions: mpsc::Receiver<Thumb>, newest: Arc<AtomicU64>) {
+    std::thread::spawn(move || {
+        let _com = Com::new();
+        let mut waiting: Vec<Thumb> = Vec::new();
+        loop {
+            if waiting.is_empty() {
+                match questions.recv() {
+                    Ok(t) => waiting.push(t),
+                    Err(_) => return,
+                }
+            }
+            waiting.extend(questions.try_iter());
+            let now = newest.load(Relaxed);
+            waiting.retain(|t| t.id == now);
+            let Some(mut t) = waiting.pop() else { continue };
+            t.picture = picture_of(&t.path, t.size).map_or(0, |b| b.0 as isize);
+            let p = Box::into_raw(Box::new(t));
+            unsafe {
+                if PostMessageW(Some(hwnd(h)), THUMB, WPARAM(0), LPARAM(p as isize)).is_err() {
+                    drop_box(p);
+                    return;
+                }
+            }
+        }
+    });
+}
+fn drop_box<T>(p: *mut T) {
+    unsafe { std::mem::drop(Box::from_raw(p)) };
+}
+
+/// Files that live only in the cloud keep their plain icon; a picture would download them.
+fn in_cloud(p: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const OFFLINE: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_attributes() & OFFLINE != 0)
+}
+fn picture_of(p: &Path, size: i32) -> Option<HBITMAP> {
+    if in_cloud(p) { item_bitmap(&p.to_string_lossy(), size.min(64)) } else { thumbnail(p, size) }
+}
+
+/// Puts a picture on a tile of the window's colour and adds it to the list. Returns its place.
+fn add_picture(f: &Files, b: HBITMAP) -> i32 {
+    let s = scale(f.hwnd, THUMB_SIZE);
+    unsafe {
+        let screen = GetDC(None);
+        let dc = CreateCompatibleDC(Some(screen));
+        let tile = CreateCompatibleBitmap(screen, s, s);
+        ReleaseDC(None, screen);
+        let old = SelectObject(dc, tile.into());
+        fill(dc, &rect(0, 0, s, s), bg());
+        if !b.is_invalid() {
+            draw_fit(dc, b, &rect(0, 0, s, s));
+        }
+        SelectObject(dc, old);
+        _ = DeleteDC(dc);
+        let i = ImageList_Add(f.thumb_images.get(), tile, None);
+        _ = DeleteObject(tile.into());
+        i
+    }
+}
+
+fn thumb_ready(t: Thumb) {
+    let b = HBITMAP(t.picture as *mut _);
+    with(|f| {
+        if t.id == f.thumb_id.load(Relaxed) && !b.is_invalid() {
+            let i = add_picture(f, b);
+            f.thumbs.borrow_mut().insert((t.path.clone(), t.modified), i.max(0));
+            let row = {
+                let items = f.items.borrow();
+                f.view.borrow().iter().position(|&i| items.get(i).is_some_and(|e| e.path == t.path))
+            };
+            if let Some(r) = row {
+                send(f.list, LVM_REDRAWITEMS, r, r as isize);
+            }
+        }
+    });
+    unsafe { _ = DeleteObject(b.into()) };
+}
+
+fn thumb_index(f: &Files, e: &Entry) -> i32 {
+    let key = (e.path.clone(), e.modified);
+    if let Some(i) = f.thumbs.borrow().get(&key) {
+        return *i;
+    }
+    let ask = Thumb { id: f.thumb_id.load(Relaxed), path: key.0.clone(), modified: key.1, size: scale(f.hwnd, THUMB_SIZE), picture: 0 };
+    _ = f.thumb_ask.send(ask);
+    f.thumbs.borrow_mut().insert(key, 0);
+    0
+}
+
+// ---- Preview ----
+
+/// Waits a moment, so holding an arrow key down doesn't load every file on the way.
+fn ask_preview() {
+    if settings::get().preview_pane {
+        with(|f| unsafe { _ = SetTimer(Some(f.hwnd), PREVIEW_TIMER, 150, None) });
+    }
+}
+
+fn load_preview() {
+    let sel = selected();
+    let entry = if sel.len() == 1 { sel.into_iter().next() } else { None };
+    with(|f| {
+        if f.preview.borrow().entry == entry {
+            return;
+        }
+        let id = f.preview_id.fetch_add(1, Relaxed) + 1;
+        *f.preview.borrow_mut() = Preview { id, entry: entry.clone(), picture: 0, text: String::new() };
+        redraw(f.hwnd);
+        let Some(e) = entry else { return };
+        let (h, newest, size) = (raw(f.hwnd), f.preview_id.clone(), scale(f.hwnd, PANE - 40));
+        std::thread::spawn(move || {
+            let _com = Com::new();
+            let text = if e.is_dir || in_cloud(&e.path) { None } else { start_of_text(&e.path) };
+            if newest.load(Relaxed) != id {
+                return;
+            }
+            let picture = if text.is_none() { picture_of(&e.path, size).map_or(0, |b| b.0 as isize) } else { 0 };
+            let p = Box::into_raw(Box::new(Preview { id, entry: Some(e), picture, text: text.unwrap_or_default() }));
+            unsafe {
+                if PostMessageW(Some(hwnd(h)), PREVIEW, WPARAM(0), LPARAM(p as isize)).is_err() {
+                    drop_box(p);
+                }
+            }
+        });
+    });
+}
+
+/// The beginning of a text file, or None when it is something else.
+fn start_of_text(p: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut b = Vec::new();
+    std::fs::File::open(p).ok()?.take(MOST_TEXT).read_to_end(&mut b).ok()?;
+    text_of(&b)
+}
+
+fn draw_preview(f: &Files, dc: HDC, r: RECT) {
+    let s = |v| scale(f.hwnd, v);
+    fill(dc, &r, bg());
+    fill(dc, &RECT { right: r.left + 1, ..r }, line());
+    let p = f.preview.borrow();
+    let inner = RECT { left: r.left + s(18), right: r.right - s(18), top: r.top + s(16), bottom: r.bottom - s(8) };
+    let Some(e) = &p.entry else {
+        text(dc, f.font.get(), "Select one file to see it here", RECT { bottom: inner.top + s(40), ..inner }, muted(), DT_CENTER);
+        return;
+    };
+    let facts = [e.kind.clone(), if e.is_dir { String::new() } else { human_size(e.size) }, date_text(e.modified)];
+    let mut y = inner.top;
+    let mut line_of = |t: &str, font, c, cy: i32| {
+        text(dc, font, t, rect(inner.left, y, inner.right - inner.left, s(cy)), c, DT_LEFT);
+        y += s(cy);
+    };
+    line_of(&file_name(&e.path), f.font.get(), ink(), 22);
+    for t in facts.iter().filter(|t| !t.is_empty()) {
+        line_of(t, f.small.get(), muted(), 18);
+    }
+    let rest = RECT { top: y + s(12), ..inner };
+    if !p.text.is_empty() {
+        paragraph(dc, f.small.get(), &p.text, rest, ink());
+    } else if p.picture != 0 {
+        let side = (rest.right - rest.left).min(rest.bottom - rest.top).max(1);
+        draw_fit(dc, HBITMAP(p.picture as *mut _), &rect(rest.left, rest.top, rest.right - rest.left, side));
+    }
+}
+
+// ---- Dropped files ----
+
+fn drop_folder(at: POINT) -> Option<PathBuf> {
+    with(|f| unsafe {
+        let mut p = at;
+        _ = ScreenToClient(f.hwnd, &mut p);
+        match spots(f).into_iter().find(|(_, r)| inside(r, p.x, p.y)).map(|s| s.0) {
+            Some(Spot::Place(i)) => return f.places.borrow().get(i).map(|p| p.path.clone()).filter(|p| !p.as_os_str().is_empty()),
+            Some(Spot::Tab(i)) if i != f.tab.get() => return f.tabs.borrow().get(i).map(|t| t.path.clone()),
+            _ => {}
+        }
+        let mut hit = LVHITTESTINFO { pt: at, ..Default::default() };
+        _ = ScreenToClient(f.list, &mut hit.pt);
+        let row = if inside(&client(f.list), hit.pt.x, hit.pt.y) {
+            send(f.list, LVM_HITTEST, 0, &mut hit as *mut _ as isize)
+        } else {
+            -1
+        };
+        let items = f.items.borrow();
+        let over = usize::try_from(row).ok().and_then(|r| items.get(*f.view.borrow().get(r)?)).filter(|e| e.is_dir).map(|e| e.path.clone());
+        over.or_else(|| (!f.searching.get()).then(|| f.path.borrow().clone())).filter(|p| !p.as_os_str().is_empty())
+    })
+}
+
+fn show_drop(plan: Option<(Op, &Path)>) {
+    let to = plan.map(|p| p.1.to_path_buf());
+    if with(|f| Some(*f.drop_to.borrow() == to)) == Some(true) {
+        return;
+    }
+    with(|f| {
+        *f.drop_to.borrow_mut() = to;
+        redraw(f.list);
+        redraw(f.hwnd);
+    });
+}
+
+fn start_drop(op: Op, files: Vec<PathBuf>, to: PathBuf, now: bool) {
+    let h = with(|f| {
+        f.ops.set(f.ops.get() + 1);
+        if to == *f.path.borrow() {
+            *f.select_next.borrow_mut() = files.iter().map(|p| file_name(p)).collect();
+        }
+        raw(f.hwnd)
+    });
+    if now {
+        run_op_now(h, op, files, Some(to));
+    } else {
+        run_op(h, op, files, Some(to));
+    }
+}
+
 // ---- Selection ----
 
 fn selected() -> Vec<Entry> {
@@ -688,10 +1119,6 @@ fn start_op(op: Op, from: Vec<PathBuf>, to: Option<PathBuf>) {
     if from.is_empty() {
         return;
     }
-    // Not every copy tool handles very long paths safely, so refuse rather than do half the job.
-    if from.iter().chain(&to).any(|p| p.as_os_str().len() >= 259) {
-        return say("That path is too long to copy, move or delete here.");
-    }
     with(|f| {
         f.ops.set(f.ops.get() + 1);
         run_op(raw(f.hwnd), op, from, to);
@@ -776,7 +1203,7 @@ fn finish_rename(row: usize, new: String) {
     }
     let to = e.path.with_file_name(&new);
     // MoveFile, unlike Rust's rename, never replaces an existing file.
-    match unsafe { MoveFileW(w(&e.path).p(), w(&to).p()) } {
+    match unsafe { MoveFileW(w(long(&e.path)).p(), w(long(&to)).p()) } {
         Ok(()) => with(|f| *f.select_next.borrow_mut() = vec![new]),
         Err(x) if x.code() == ERROR_ALREADY_EXISTS.to_hresult() => say(format!("\u{201c}{new}\u{201d} already exists here.")),
         Err(x) => say(format!("Can't rename: {}", x.message())),
@@ -824,13 +1251,20 @@ fn key(k: VIRTUAL_KEY) -> bool {
         VK_UP if alt => up(),
         VK_D if alt => focus_box(true),
         VK_RETURN if alt => properties(),
+        VK_P if alt => toggle(|s| s.preview_pane = !s.preview_pane),
         _ if alt => return false,
         VK_L if ctrl => focus_box(true),
         VK_F if ctrl => focus_box(false),
         VK_H if ctrl => toggle_hidden(),
         VK_N if ctrl && shift => new_folder(),
         VK_N if ctrl => open_file_manager(Some(&current())),
-        VK_W if ctrl => with(|f| unsafe { _ = PostMessageW(Some(f.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }),
+        VK_T if ctrl => new_tab(current(), true),
+        VK_W if ctrl => close_tab(with(|f| f.tab.get())),
+        VK_TAB if ctrl => {
+            let (n, i) = with(|f| (f.tabs.borrow().len(), f.tab.get()));
+            switch_tab((i + if shift { n - 1 } else { 1 }) % n);
+        }
+        VIRTUAL_KEY(0x31..=0x39) if ctrl => switch_tab(k.0 as usize - 0x31),
         VK_F5 => reload(),
         VK_F4 => focus_box(true),
         VK_TAB => with(|f| unsafe {
@@ -872,14 +1306,14 @@ fn context_menu(at: POINT) {
         if !drives {
             items.extend([(20, "New folder\tCtrl+Shift+N"), (21, "Paste\tCtrl+V"), (0, ""), (22, "Open in Terminal")]);
         }
-        items.extend([(23, "Refresh\tF5"), (24, "Show or hide hidden files\tCtrl+H")]);
+        items.extend([(25, "New tab\tCtrl+T"), (23, "Refresh\tF5"), (24, "Show or hide hidden files\tCtrl+H")]);
         if !drives {
             items.extend([(0, ""), (9, "Properties\tAlt+Enter")]);
         }
     } else {
         items.push((1, "Open\tEnter"));
         if sel.len() == 1 && sel[0].is_dir {
-            items.push((2, "Open in new window"));
+            items.extend([(11, "Open in new tab"), (2, "Open in new window")]);
         }
         if with(|f| f.searching.get()) {
             items.push((10, "Show in its folder"));
@@ -915,6 +1349,8 @@ fn context_menu(at: POINT) {
             }
         }
         9 => properties(),
+        11 => new_tab(paths[0].clone(), true),
+        25 => new_tab(current(), true),
         10 => {
             with(|f| *f.select_next.borrow_mut() = vec![file_name(&paths[0])]);
             go(paths[0].parent().map(Path::to_path_buf).unwrap_or_default());
@@ -935,16 +1371,25 @@ fn layout() {
         let s = |v| scale(f.hwnd, v);
         let r = client(f.hwnd);
         let filter = s(230);
-        _ = MoveWindow(f.list, s(SIDE), s(BAR), (r.right - s(SIDE)).max(0), (r.bottom - s(BAR) - s(FOOT)).max(0), true);
+        let pane = if settings::get().preview_pane { s(PANE) } else { 0 };
+        _ = MoveWindow(f.list, s(SIDE), s(TOP), (r.right - s(SIDE) - pane).max(0), (r.bottom - s(TOP) - s(FOOT)).max(0), true);
         let left = s(132);
-        _ = MoveWindow(f.address, left + s(10), s(17), (r.right - filter - s(28) - left - s(20)).max(0), s(18), true);
-        _ = MoveWindow(f.filter, r.right - filter - s(2), s(17), filter - s(20), s(18), true);
-        let mut rest = client(f.list).right;
-        for (i, (_, cx)) in COLUMNS.iter().enumerate().skip(1) {
-            send(f.list, LVM_SETCOLUMNWIDTH, i, s(*cx) as isize);
-            rest -= s(*cx);
+        _ = MoveWindow(f.address, left + s(10), s(TABS + 17), (r.right - filter - s(28) - left - s(20)).max(0), s(18), true);
+        _ = MoveWindow(f.filter, r.right - filter - s(2), s(TABS + 17), filter - s(20), s(18), true);
+        // In a narrow list the type goes first, then the date, so the names stay readable.
+        let mut rest = client(f.list).right - s(COLUMNS[3].1);
+        let mut widths = [0; 4];
+        widths[3] = s(COLUMNS[3].1);
+        for i in [1, 2] {
+            if rest - s(COLUMNS[i].1) >= s(180) {
+                widths[i] = s(COLUMNS[i].1);
+                rest -= widths[i];
+            }
         }
-        send(f.list, LVM_SETCOLUMNWIDTH, 0, rest.max(s(160)) as isize);
+        widths[0] = rest.max(s(120));
+        for (i, cx) in widths.iter().enumerate() {
+            send(f.list, LVM_SETCOLUMNWIDTH, i, *cx as isize);
+        }
         redraw(f.hwnd);
     });
 }
@@ -952,12 +1397,26 @@ fn layout() {
 fn spots(f: &Files) -> Vec<(Spot, RECT)> {
     let s = |v| scale(f.hwnd, v);
     let mut v = vec![
-        (Spot::Back, rect(s(8), s(9), s(36), s(33))),
-        (Spot::Forward, rect(s(48), s(9), s(36), s(33))),
-        (Spot::Up, rect(s(88), s(9), s(36), s(33))),
+        (Spot::Back, rect(s(8), s(TABS + 9), s(36), s(33))),
+        (Spot::Forward, rect(s(48), s(TABS + 9), s(36), s(33))),
+        (Spot::Up, rect(s(88), s(TABS + 9), s(36), s(33))),
     ];
+    // The buttons at the right end first, then the tabs share what is left.
+    let end = client(f.hwnd).right;
+    v.push((Spot::Preview, rect(end - s(86), s(6), s(76), s(27))));
+    v.push((Spot::Thumbnails, rect(end - s(188), s(6), s(98), s(27))));
+    let n = f.tabs.borrow().len() as i32;
+    let each = ((end - s(188 + 8 + 40)) / n.max(1)).clamp(s(24), s(190));
+    for i in 0..n {
+        let r = rect(s(8) + each * i, s(6), each - s(4), s(TABS - 6));
+        if each > s(70) {
+            v.push((Spot::CloseTab(i as usize), rect(r.right - s(24), r.top + s(5), s(20), s(20))));
+        }
+        v.push((Spot::Tab(i as usize), r));
+    }
+    v.push((Spot::NewTab, rect(s(8) + each * n, s(6), s(30), s(27))));
     for i in 0..f.places.borrow().len() {
-        v.push((Spot::Place(i), rect(s(8), s(BAR + 4) + s(PLACE) * i as i32, s(SIDE - 16), s(PLACE - 2))));
+        v.push((Spot::Place(i), rect(s(8), s(TOP + 4) + s(PLACE) * i as i32, s(SIDE - 16), s(PLACE - 2))));
     }
     v
 }
@@ -965,16 +1424,53 @@ fn spots(f: &Files) -> Vec<(Spot, RECT)> {
 fn draw(f: &Files, dc: HDC, r: RECT) {
     let s = |v| scale(f.hwnd, v);
     fill(dc, &r, panel());
+    fill(dc, &RECT { bottom: s(TABS), ..r }, bg());
     let filter = s(230);
-    round(dc, &RECT { left: s(132), top: s(9), right: r.right - filter - s(20), bottom: s(42) }, s(8), field());
-    round(dc, &RECT { left: r.right - filter - s(12), top: s(9), right: r.right - s(10), bottom: s(42) }, s(8), field());
+    round(dc, &RECT { left: s(132), top: s(TABS + 9), right: r.right - filter - s(20), bottom: s(TABS + 42) }, s(8), field());
+    round(dc, &RECT { left: r.right - filter - s(12), top: s(TABS + 9), right: r.right - s(10), bottom: s(TABS + 42) }, s(8), field());
     let places = f.places.borrow();
     let here = f.path.borrow();
-    for (spot, r) in spots(f) {
+    let drop_to = f.drop_to.borrow();
+    let tabs = f.tabs.borrow();
+    // Tabs are drawn before the close buttons that sit on them.
+    let mut all = spots(f);
+    all.sort_by_key(|(s, _)| matches!(s, Spot::CloseTab(_)));
+    for (spot, r) in all {
         let hot = f.hover.get() == Some(spot);
+        match spot {
+            Spot::Tab(i) => {
+                let on = i == f.tab.get();
+                let path = if on { &*here } else { &tabs[i].path };
+                if on {
+                    round(dc, &RECT { bottom: r.bottom + s(8), ..r }, s(10), panel());
+                } else if hot || drop_to.as_ref() == Some(path) {
+                    round(dc, &RECT { bottom: r.bottom - s(4), ..r }, s(10), hover());
+                }
+                let label = RECT { left: r.left + s(12), right: r.right - s(26), bottom: r.bottom - s(2), ..r };
+                text(dc, f.font.get(), &tab_name(path), label, if on { ink() } else { muted() }, DT_LEFT);
+                continue;
+            }
+            Spot::CloseTab(_) | Spot::NewTab => {
+                if hot {
+                    round(dc, &r, s(6), line());
+                }
+                text(dc, f.font.get(), if spot == Spot::NewTab { "+" } else { "\u{00d7}" }, r, muted(), DT_CENTER);
+                continue;
+            }
+            Spot::Thumbnails | Spot::Preview => {
+                let (label, on) = if spot == Spot::Preview { ("Preview", settings::get().preview_pane) } else { ("Thumbnails", thumbs_on()) };
+                if on || hot {
+                    round(dc, &r, s(8), if on { chosen() } else { hover() });
+                }
+                text(dc, f.small.get(), label, r, if on { ink() } else { muted() }, DT_CENTER);
+                continue;
+            }
+            _ => {}
+        }
         if let Spot::Place(i) = spot {
             let p = &places[i];
             let on = p.path == *here;
+            let hot = hot || (!p.path.as_os_str().is_empty() && drop_to.as_ref() == Some(&p.path));
             if on || hot {
                 round(dc, &r, s(8), if on { chosen() } else { hover() });
             }
@@ -1003,7 +1499,10 @@ fn draw(f: &Files, dc: HDC, r: RECT) {
             text(dc, f.font.get(), label, r, if on { ink() } else { line() }, DT_CENTER);
         }
     }
-    drop((places, here));
+    std::mem::drop((places, here, tabs, drop_to));
+    if settings::get().preview_pane {
+        draw_preview(f, dc, RECT { left: r.right - s(PANE), top: s(TOP), right: r.right, bottom: r.bottom - s(FOOT) });
+    }
 
     let n = f.view.borrow().len();
     let mut status = if f.searching.get() {
@@ -1065,6 +1564,9 @@ fn date_text(ticks: u64) -> String {
 
 /// Icon position in the system's icon list. Most files share one per extension.
 fn image(f: &Files, e: &Entry) -> i32 {
+    if thumbs_on() {
+        return thumb_index(f, e);
+    }
     let drive = e.is_dir && e.path.parent().is_none();
     let ext = extension(&e.path);
     let own = drive || (!e.is_dir && matches!(ext.as_str(), "exe" | "lnk" | "ico" | "url" | "msi" | "scr"));
@@ -1110,7 +1612,10 @@ fn notify(lp: LPARAM) -> LRESULT {
         }
         match head.code {
             LVN_GETDISPINFOW => with(|f| fill_cell(f, &mut (*(lp.0 as *mut NMLVDISPINFOW)).item)),
-            LVN_ITEMCHANGED | LVN_ODSTATECHANGED => with(redraw_status),
+            LVN_ITEMCHANGED | LVN_ODSTATECHANGED => {
+                with(redraw_status);
+                ask_preview();
+            }
             LVN_COLUMNCLICK => {
                 let c = (*(lp.0 as *const NMLISTVIEW)).iSubItem as usize;
                 resort([SortKey::Name, SortKey::Modified, SortKey::Kind, SortKey::Size][c.min(3)]);
@@ -1156,12 +1661,7 @@ fn notify(lp: LPARAM) -> LRESULT {
             }
             LVN_BEGINDRAG if !at_drives() => {
                 let v: Vec<PathBuf> = selected().into_iter().map(|e| e.path).collect();
-                let h = hwnd(with(|f| {
-                    f.dragging.set(true);
-                    raw(f.hwnd)
-                }));
-                drag_out(h, &v);
-                with(|f| f.dragging.set(false));
+                drag_out(hwnd(with(|f| raw(f.hwnd))), &v);
             }
             NM_CUSTOMDRAW => {
                 let d = &mut *(lp.0 as *mut NMLVCUSTOMDRAW);
@@ -1174,6 +1674,12 @@ fn notify(lp: LPARAM) -> LRESULT {
                         f.view.borrow().get(d.nmcd.dwItemSpec).and_then(|&i| items.get(i)).is_some_and(|e| e.hidden)
                     });
                     d.clrText = if dim { muted() } else { ink() };
+                    let target = with(|f| {
+                        let (items, to) = (f.items.borrow(), f.drop_to.borrow());
+                        let e = f.view.borrow().get(d.nmcd.dwItemSpec).and_then(|&i| items.get(i));
+                        e.is_some_and(|e| Some(&e.path) == to.as_ref())
+                    });
+                    d.clrTextBk = if target { chosen() } else { bg() };
                 }
             }
             _ => {}
@@ -1182,13 +1688,15 @@ fn notify(lp: LPARAM) -> LRESULT {
     }
 }
 
-/// Draws the column headings to match the dark window, and receives dropped files.
+/// Draws the column headings to match the window, and opens folders in a new tab with the middle button.
 extern "system" fn list_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
     unsafe {
-        if m == WM_DROPFILES {
-            let v = dropped(HDROP(wp.0 as *mut _));
-            if !at_drives() && !with(|f| f.dragging.get()) {
-                start_op(Op::Copy, v, Some(current()));
+        if m == WM_MBUTTONUP {
+            let mut hit = LVHITTESTINFO { pt: POINT { x: lo(lp.0), y: hi(lp.0) }, ..Default::default() };
+            let row = send(h, LVM_HITTEST, 0, &mut hit as *mut _ as isize);
+            let e = with(|f| f.view.borrow().get(usize::try_from(row).ok()?).and_then(|&i| f.items.borrow().get(i).cloned()));
+            if let Some(e) = e.filter(|e| e.is_dir) {
+                new_tab(e.path, false);
             }
             return LRESULT(0);
         }
@@ -1246,6 +1754,7 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             WM_DPICHANGED => {
                 let r = *(lp.0 as *const RECT);
                 with(set_fonts);
+                with(set_view);
                 _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
                 layout();
             }
@@ -1284,6 +1793,11 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 Some(Spot::Back) => step(true),
                 Some(Spot::Forward) => step(false),
                 Some(Spot::Up) => up(),
+                Some(Spot::Tab(i)) => switch_tab(i),
+                Some(Spot::CloseTab(i)) => close_tab(i),
+                Some(Spot::NewTab) => new_tab(current(), true),
+                Some(Spot::Thumbnails) => toggle(|s| s.thumbnails = !s.thumbnails),
+                Some(Spot::Preview) => toggle(|s| s.preview_pane = !s.preview_pane),
                 Some(Spot::Place(i)) => {
                     if let Some(p) = with(|f| f.places.borrow().get(i).map(|p| p.path.clone())) {
                         go(p);
@@ -1291,11 +1805,35 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 }
                 None => {}
             },
+            WM_MBUTTONUP => match at(lp) {
+                Some(Spot::Tab(i) | Spot::CloseTab(i)) => close_tab(i),
+                Some(Spot::Place(i)) => {
+                    if let Some(p) = with(|f| f.places.borrow().get(i).map(|p| p.path.clone())) {
+                        new_tab(p, false);
+                    }
+                }
+                _ => {}
+            },
+            WM_TIMER if wp.0 == PREVIEW_TIMER => {
+                _ = KillTimer(Some(h), PREVIEW_TIMER);
+                load_preview();
+            }
+            THUMB => thumb_ready(*Box::from_raw(lp.0 as *mut Thumb)),
+            PREVIEW => {
+                let p = *Box::from_raw(lp.0 as *mut Preview);
+                with(|f| {
+                    if p.id == f.preview_id.load(Relaxed) {
+                        *f.preview.borrow_mut() = p;
+                        redraw(h);
+                    }
+                });
+            }
+            _ if m == settings::changed_message() => settings_changed(),
             WM_CONTEXTMENU if with(|f| wp.0 as isize == raw(f.list)) => {
                 let mut p = POINT { x: lo(lp.0), y: hi(lp.0) };
                 if lp.0 == -1 {
                     // Opened from the keyboard
-                    p = POINT { x: scale(h, SIDE + 40), y: scale(h, BAR + 50) };
+                    p = POINT { x: scale(h, SIDE + 40), y: scale(h, TOP + 50) };
                     _ = ClientToScreen(h, &mut p);
                 }
                 context_menu(p);

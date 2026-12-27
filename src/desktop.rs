@@ -77,7 +77,14 @@ pub fn show() {
             )
         };
         let std::result::Result::Ok(h) = h else { return };
-        unsafe { DragAcceptFiles(h, true) };
+        crate::drop::accept(h, crate::drop::Hooks {
+            folder: drop_folder,
+            show: |_| {},
+            start: |op, files, to, now| {
+                let h = with(|d| raw(d.hwnd));
+                if now { run_op_now(h, op, files, Some(to)) } else { run_op(h, op, files, Some(to)) }
+            },
+        });
         D.with(|d| {
             _ = d.set(Desktop {
                 hwnd: h, wallpaper: Default::default(), items: Default::default(), focus: Cell::new(None),
@@ -89,6 +96,17 @@ pub fn show() {
     cover();
     load();
     with(|d| unsafe { _ = ShowWindow(d.hwnd, SW_SHOWNOACTIVATE) });
+}
+
+/// A folder under the mouse takes dropped files, otherwise the desktop itself does.
+fn drop_folder(at: POINT) -> Option<PathBuf> {
+    let mut at = at;
+    let over = with(|d| {
+        unsafe { _ = ScreenToClient(d.hwnd, &mut at) };
+        let i = item_at(d, at.x, at.y)?;
+        d.items.borrow().get(i).filter(|i| i.is_dir && !i.bin).map(|i| i.path.clone())
+    });
+    over.or_else(|| folders().into_iter().next())
 }
 
 pub fn hide() {
@@ -661,12 +679,6 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 context_menu(p);
             }
             WM_KEYDOWN => key(VIRTUAL_KEY(wp.0 as u16)),
-            WM_DROPFILES => {
-                let v = dropped(HDROP(wp.0 as *mut _));
-                if let Some(to) = folders().into_iter().next().filter(|t| v.iter().any(|p| p.parent() != Some(t))) {
-                    run_op(raw(h), Op::Copy, v, Some(to));
-                }
-            }
             ITEMS => {
                 let v = *Box::from_raw(lp.0 as *mut Vec<Item>);
                 with(|d| {

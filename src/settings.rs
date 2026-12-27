@@ -1,6 +1,6 @@
 //! The saved settings, shared by every window of the program.
 
-use crate::core::Settings;
+pub use crate::core::Settings;
 use crate::util::*;
 use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock};

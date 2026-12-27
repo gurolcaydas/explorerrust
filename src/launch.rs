@@ -307,7 +307,11 @@ pub fn launch(app: App) {
 /// Opens a file, folder, program or link the way a double-click would.
 /// Runs on its own thread because the target may take a while to respond.
 pub fn open(target: impl AsRef<OsStr>, args: &str, dir: Option<&Path>) {
-    let (target, args) = (target.as_ref().to_os_string(), OsString::from(args));
+    let mut target = target.as_ref().to_os_string();
+    if target.len() >= 259 {
+        target = short_path(Path::new(&target)).into_os_string();
+    }
+    let args = OsString::from(args);
     let dir = dir.map(Path::to_path_buf);
     std::thread::spawn(move || {
         let _com = Com::new();

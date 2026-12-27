@@ -14,7 +14,7 @@ use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::Memory::*;
-use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY, DROPEFFECT_LINK};
+use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, IDropSource};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -29,43 +29,55 @@ pub enum Op {
     DeleteForever,
 }
 
-/// Runs in the background with Windows' own progress, conflict and confirmation dialogs.
+/// Runs in the background. The window gets OP_DONE at the end.
 pub fn run_op(window: isize, op: Op, from: Vec<PathBuf>, to: Option<PathBuf>) {
     std::thread::spawn(move || {
         let _com = Com::new();
-        let list = |v: &[PathBuf]| -> Vec<u16> {
-            v.iter().flat_map(|p| p.as_os_str().encode_wide().chain([0])).chain([0]).collect()
-        };
-        let to = match (op, &to) {
-            (Op::Duplicate, Some(dir)) => copy_names(&from, dir),
-            _ => to.into_iter().collect(),
-        };
-        let (from, to) = (list(&from), list(&to));
-        let (func, flags) = match op {
-            Op::Copy => (FO_COPY, FOF_NOCONFIRMMKDIR),
-            Op::Duplicate => (FO_COPY, FOF_NOCONFIRMMKDIR | FOF_MULTIDESTFILES),
-            Op::Move => (FO_MOVE, FOF_NOCONFIRMMKDIR),
-            // Warns first if something is too big for the Recycle Bin.
-            Op::Recycle => (FO_DELETE, FOF_ALLOWUNDO | FOF_WANTNUKEWARNING),
-            Op::DeleteForever => (FO_DELETE, FILEOPERATION_FLAGS(0)),
-        };
-        let mut f = SHFILEOPSTRUCTW {
-            hwnd: hwnd(window),
-            wFunc: func,
-            pFrom: PCWSTR(from.as_ptr()),
-            pTo: if matches!(op, Op::Recycle | Op::DeleteForever) { PCWSTR::null() } else { PCWSTR(to.as_ptr()) },
-            fFlags: flags.0 as u16,
-            ..Default::default()
-        };
-        let r = unsafe { SHFileOperationW(&mut f) };
-        // 1223 and 0x75 both mean the person pressed Cancel.
-        let code = if f.fAnyOperationsAborted.as_bool() || r == 1223 || r == 0x75 { 0 } else { r };
-        unsafe { _ = PostMessageW(Some(hwnd(window)), OP_DONE, WPARAM(code as usize), LPARAM(0)) };
+        run_op_now(window, op, from, to);
     });
 }
 
+/// Uses Windows' own progress, conflict and confirmation dialogs, except for very long paths.
+pub fn run_op_now(window: isize, op: Op, from: Vec<PathBuf>, to: Option<PathBuf>) {
+    let done = |code: i32| unsafe { _ = PostMessageW(Some(hwnd(window)), OP_DONE, WPARAM(code as usize), LPARAM(0)) };
+    if crate::longops::needed(&from, to.as_deref()) {
+        if let Err(e) = crate::longops::run(hwnd(window), op, &from, to.as_deref()) {
+            message(Some(hwnd(window)), &e, MB_ICONWARNING);
+        }
+        return done(0);
+    }
+    let list = |v: &[PathBuf]| -> Vec<u16> {
+        v.iter().flat_map(|p| p.as_os_str().encode_wide().chain([0])).chain([0]).collect()
+    };
+    let to = match (op, &to) {
+        (Op::Duplicate, Some(dir)) => copy_names(&from, dir),
+        _ => to.into_iter().collect(),
+    };
+    let (from, to) = (list(&from), list(&to));
+    let (func, flags) = match op {
+        Op::Copy => (FO_COPY, FOF_NOCONFIRMMKDIR),
+        Op::Duplicate => (FO_COPY, FOF_NOCONFIRMMKDIR | FOF_MULTIDESTFILES),
+        Op::Move => (FO_MOVE, FOF_NOCONFIRMMKDIR),
+        // Warns first if something is too big for the Recycle Bin.
+        Op::Recycle => (FO_DELETE, FOF_ALLOWUNDO | FOF_WANTNUKEWARNING),
+        Op::DeleteForever => (FO_DELETE, FILEOPERATION_FLAGS(0)),
+    };
+    let mut f = SHFILEOPSTRUCTW {
+        hwnd: hwnd(window),
+        wFunc: func,
+        pFrom: PCWSTR(from.as_ptr()),
+        pTo: if matches!(op, Op::Recycle | Op::DeleteForever) { PCWSTR::null() } else { PCWSTR(to.as_ptr()) },
+        fFlags: flags.0 as u16,
+        ..Default::default()
+    };
+    let r = unsafe { SHFileOperationW(&mut f) };
+    // 1223 and 0x75 both mean the person pressed Cancel.
+    let code = if f.fAnyOperationsAborted.as_bool() || r == 1223 || r == 0x75 { 0 } else { r };
+    done(code);
+}
+
 /// "photo.jpg" becomes "photo - Copy.jpg", then "photo - Copy (2).jpg".
-fn copy_names(from: &[PathBuf], dir: &Path) -> Vec<PathBuf> {
+pub fn copy_names(from: &[PathBuf], dir: &Path) -> Vec<PathBuf> {
     from.iter()
         .map(|p| {
             let ext = p.extension().filter(|_| !p.is_dir()).map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
@@ -177,7 +189,7 @@ pub fn clipboard_text(h: HWND, text: &str) {
     }
 }
 
-fn names(d: HDROP) -> Vec<PathBuf> {
+pub fn names(d: HDROP) -> Vec<PathBuf> {
     unsafe {
         (0..DragQueryFileW(d, u32::MAX, None))
             .map(|i| {
@@ -187,11 +199,6 @@ fn names(d: HDROP) -> Vec<PathBuf> {
             })
             .collect()
     }
-}
-pub fn dropped(d: HDROP) -> Vec<PathBuf> {
-    let v = names(d);
-    unsafe { DragFinish(d) };
-    v
 }
 
 // ---- Shell items ----
@@ -213,13 +220,51 @@ fn item_array(paths: &[PathBuf]) -> Result<IShellItemArray> {
     }
 }
 
-/// Offers copy and link only: a move would leave deleting the originals up to us.
-pub fn drag_out(h: HWND, paths: &[PathBuf]) {
+/// The same files as their folder describes them. Works for files from one folder.
+fn folder_data(h: HWND, paths: &[PathBuf]) -> Result<IDataObject> {
     unsafe {
-        if let Ok(d) = item_array(paths).and_then(|a| a.BindToHandler::<_, IDataObject>(None, &BHID_DataObject)) {
-            _ = SHDoDragDrop(Some(h), &d, None, DROPEFFECT_COPY | DROPEFFECT_LINK);
+        let mut ids: Vec<*mut ITEMIDLIST> = Vec::new();
+        for p in paths {
+            let mut id = std::ptr::null_mut();
+            if p.parent() == paths[0].parent() && SHParseDisplayName(w(p).p(), None, &mut id, 0, None).is_ok() {
+                ids.push(id);
+            }
+        }
+        let r = match ids.first() {
+            Some(first) if ids.len() == paths.len() => SHBindToParent::<IShellFolder>(*first, None).and_then(|f| {
+                let last: Vec<*const ITEMIDLIST> = ids.iter().map(|i| ILFindLastID(*i) as *const _).collect();
+                f.GetUIObjectOf(h, &last, None)
+            }),
+            _ => Err(E_INVALIDARG.into()),
+        };
+        for id in ids {
+            CoTaskMemFree(Some(id as *const _));
+        }
+        r
+    }
+}
+
+thread_local!(static DRAGGING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// Whether the files being dragged over us are our own.
+pub fn dragging() -> bool {
+    DRAGGING.get()
+}
+
+/// Whoever receives the files does the moving. We never delete anything here, whatever they report.
+pub fn drag_out(h: HWND, paths: &[PathBuf]) {
+    DRAGGING.set(true);
+    unsafe {
+        if let Ok(d) = item_array(paths).and_then(|a| a.BindToHandler::<_, IDataObject>(None, &BHID_DataObject)).or_else(|_| folder_data(h, paths)) {
+            let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+            let r = SHDoDragDrop(Some(h), &d, None, all);
+            if r.is_err_and(|e| e.code() == E_INVALIDARG) {
+                let source: IDropSource = crate::drop::Source.into();
+                _ = SHDoDragDrop(Some(h), &d, &source, all);
+            }
         }
     }
+    DRAGGING.set(false);
 }
 
 pub fn show_properties(h: HWND, paths: &[PathBuf]) {

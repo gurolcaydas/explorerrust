@@ -13,7 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 type Switch = (&'static str, &'static str, fn(&mut Settings) -> &mut bool);
 
-const SWITCHES: [Switch; 8] = [
+const SWITCHES: [Switch; 10] = [
     ("Taskbar at the bottom", "Otherwise it sits at the top", |s| &mut s.bottom),
     ("Taskbar on every monitor", "Otherwise only on the main one", |s| &mut s.all_monitors),
     ("Each taskbar shows its own windows", "Only matters with several monitors", |s| &mut s.own_windows),
@@ -22,6 +22,8 @@ const SWITCHES: [Switch; 8] = [
     ("Clipboard history", "Last 50 texts, Ctrl+Alt+V. Never saved to disk", |s| &mut s.clipboard),
     ("Wallpaper and desktop", "Only while Windows Explorer is closed", |s| &mut s.desktop),
     ("Desktop icons", "On that desktop", |s| &mut s.desktop_icons),
+    ("Thumbnails in the file manager", "Large pictures instead of a list", |s| &mut s.thumbnails),
+    ("Preview pane in the file manager", "Alt+P switches it too", |s| &mut s.preview_pane),
 ];
 const ACCENTS: [u32; 7] = [0xE2703E, 0xD9A521, 0x3FA66B, 0x2B9FA8, 0x3B82F6, 0x8B5CF6, 0xD9487D];
 

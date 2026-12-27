@@ -237,6 +237,35 @@ pub fn sort_entries(v: &mut [Entry], key: SortKey, descending: bool) {
     });
 }
 
+/// Reads the start of a file as text. None when it doesn't look like text.
+pub fn text_of(b: &[u8]) -> Option<String> {
+    let wide = |b: &[u8], f: fn([u8; 2]) -> u16| {
+        let v: Vec<u16> = b.chunks_exact(2).map(|c| f([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&v)
+    };
+    let s = match b {
+        [0xFF, 0xFE, rest @ ..] => wide(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => wide(rest, u16::from_be_bytes),
+        _ if b.contains(&0) || b.starts_with(b"%PDF") => return None,
+        _ => match std::str::from_utf8(b) {
+            Ok(s) => s.trim_start_matches('\u{feff}').to_string(),
+            // Cut off in the middle of a letter
+            Err(e) if e.error_len().is_none() => String::from_utf8_lossy(&b[..e.valid_up_to()]).into_owned(),
+            // Older Turkish files: Windows-1254 differs from plain Latin in six letters.
+            Err(_) => b
+                .iter()
+                .map(|&c| match c {
+                    0xD0 => '\u{11E}', 0xDD => '\u{130}', 0xDE => '\u{15E}',
+                    0xF0 => '\u{11F}', 0xFD => '\u{131}', 0xFE => '\u{15F}',
+                    c => c as char,
+                })
+                .collect(),
+        },
+    };
+    let odd = s.chars().filter(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t' | '\u{c}')).count();
+    (!s.trim().is_empty() && odd * 50 <= s.chars().count()).then_some(s)
+}
+
 /// Everything the person can change, kept as plain "name=value" lines.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -693,5 +722,17 @@ mod tests {
         assert_eq!(r, [("C:\\Users\\Fatura Ağustos.pdf".to_string(), false)]);
         assert!(ix.search("a", 10, || true).is_none());
         assert_eq!(ix.search("e", 1, || false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn text_or_not() {
+        assert_eq!(text_of("merhaba dünya".as_bytes()).as_deref(), Some("merhaba dünya"));
+        assert_eq!(text_of(b"\xFF\xFEa\0b\0").as_deref(), Some("ab"));
+        assert_eq!(text_of(b"\xEF\xBB\xBFx").as_deref(), Some("x"));
+        assert_eq!(text_of(&"aş".as_bytes()[..2]).as_deref(), Some("a"));
+        assert_eq!(text_of(b"\xDDyi g\xFCn").as_deref(), Some("İyi gün"));
+        assert_eq!(text_of(b"MZ\0\x01"), None);
+        assert_eq!(text_of(b"%PDF-1.7"), None);
+        assert_eq!(text_of(b""), None);
     }
 }

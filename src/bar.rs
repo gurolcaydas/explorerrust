@@ -114,6 +114,8 @@ struct Shared {
     status: Cell<Status>,
     pins: RefCell<Vec<(App, Icon)>>,
     pins_version: Cell<usize>,
+    /// The settings that the bars show now.
+    applied: RefCell<settings::Settings>,
     /// Whether Explorer was running when the bars were last placed.
     with_explorer: Cell<bool>,
     /// Seconds without Explorer. We take over its tray and desktop only once it stays away.
@@ -178,7 +180,7 @@ pub fn run(bottom: bool) {
                 control, force_bottom: bottom, folder: type_icon(std::path::Path::new("folder"), true, false),
                 bars: Default::default(), wins: Default::default(), active: Default::default(),
                 clock: Default::default(), status: Default::default(), pins: Default::default(),
-                pins_version: Cell::new(0), with_explorer: Cell::new(true), away: Cell::new(0),
+                pins_version: Cell::new(0), applied: RefCell::new(settings::get()), with_explorer: Cell::new(true), away: Cell::new(0),
                 minimized: Default::default(), shell_hook: RegisterWindowMessageW(w!("SHELLHOOK")),
                 explorer_restarted: RegisterWindowMessageW(w!("TaskbarCreated")),
             });
@@ -1057,7 +1059,15 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 /// Applies changed settings to everything this process shows.
 fn apply_settings() {
     settings::load();
-    keys::enable(settings::get().win_key);
+    let new = settings::get();
+    let mut old = with(|s| Some(s.applied.replace(new.clone()))).unwrap_or_default();
+    // These two only matter to the file manager.
+    (old.thumbnails, old.preview_pane) = (new.thumbnails, new.preview_pane);
+    crate::settings_ui::refresh();
+    if old == new {
+        return;
+    }
+    keys::enable(new.win_key);
     if standing_in() {
         if settings::get().desktop && desktop::visible() {
             desktop::refresh();
@@ -1067,10 +1077,12 @@ fn apply_settings() {
             desktop::hide();
         }
     }
-    load_pins();
-    build();
+    hide_tip();
+    load_pins(); // also redraws the bars
+    if (old.bottom, old.all_monitors) != (new.bottom, new.all_monitors) {
+        build();
+    }
     launcher::refresh();
-    crate::settings_ui::refresh();
 }
 
 extern "system" fn control_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
