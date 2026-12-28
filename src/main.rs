@@ -48,6 +48,18 @@ mod find;
 #[cfg(windows)]
 mod zips;
 #[cfg(windows)]
+mod calendar;
+#[cfg(windows)]
+mod media;
+#[cfg(windows)]
+mod notify;
+#[cfg(windows)]
+mod snap;
+#[cfg(windows)]
+mod spaces;
+#[cfg(windows)]
+mod switcher;
+#[cfg(windows)]
 mod util;
 
 #[cfg(not(windows))]

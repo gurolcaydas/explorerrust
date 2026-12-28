@@ -192,8 +192,30 @@ extern "system" fn tip_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT 
     }
 }
 
-/// A notification from a program, in the corner next to the bar.
+struct Toast {
+    title: String,
+    body: String,
+    corner: POINT,
+    bottom: bool,
+    reply: Option<(HWND, u32, usize, isize)>,
+}
+thread_local!(static WAITING: RefCell<Vec<Toast>> = const { RefCell::new(Vec::new()) });
+
+/// A notification from a program, in the corner next to the bar. Several are shown one after the other.
 pub fn show_toast(title: &str, body: &str, corner: POINT, bottom: bool, reply: Option<(HWND, u32, usize, isize)>) {
+    let showing = TOAST.with(|p| p.get().is_some_and(|p| unsafe { IsWindowVisible(p.hwnd.get()) }.as_bool()));
+    if showing {
+        return WAITING.with(|w| {
+            let mut w = w.borrow_mut();
+            if w.len() < 10 {
+                w.push(Toast { title: title.into(), body: body.into(), corner, bottom, reply });
+            }
+        });
+    }
+    toast_now(title, body, corner, bottom, reply);
+}
+
+fn toast_now(title: &str, body: &str, corner: POINT, bottom: bool, reply: Option<(HWND, u32, usize, isize)>) {
     let h = window(&TOAST, w!("ExplorerRustToast"), Some(toast_proc));
     TOAST.with(|p| unsafe {
         let p = p.get().unwrap();
@@ -208,7 +230,7 @@ pub fn show_toast(title: &str, body: &str, corner: POINT, bottom: bool, reply: O
         p.reply.set(reply);
         let y = if bottom { corner.y - cy - s(10) } else { corner.y + s(10) };
         _ = SetWindowPos(h, Some(HWND_TOPMOST), corner.x - cx - s(10), y, cx, cy, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        SetTimer(Some(h), 1, 7000, None);
+        SetTimer(Some(h), 1, if WAITING.with(|w| w.borrow().is_empty()) { 7000 } else { 4000 }, None);
         redraw(h);
     });
 }
@@ -242,6 +264,10 @@ extern "system" fn toast_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                         _ = AllowSetForegroundWindow(pid);
                         _ = PostMessageW(Some(to), msg, WPARAM(a), LPARAM(b));
                     }
+                }
+                let next = WAITING.with(|w| (!w.borrow().is_empty()).then(|| w.borrow_mut().remove(0)));
+                if let Some(t) = next {
+                    toast_now(&t.title, &t.body, t.corner, t.bottom, t.reply);
                 }
             }
             _ => return DefWindowProcW(h, m, wp, lp),

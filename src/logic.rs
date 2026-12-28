@@ -170,6 +170,109 @@ pub fn line_with(text: &str, folded: &str) -> Option<String> {
     })
 }
 
+// ---- Placing windows ----
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Zone {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    Max,
+    /// Wherever the person had put it.
+    Free,
+    Min,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Arrow {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// Left, top, right, bottom of a zone in a screen's free space.
+pub fn zone_rect(z: Zone, (l, t, r, b): (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    let (x, y) = ((l + r) / 2, (t + b) / 2);
+    match z {
+        Zone::Left => (l, t, x, b),
+        Zone::Right => (x, t, r, b),
+        Zone::Top => (l, t, r, y),
+        Zone::Bottom => (l, y, r, b),
+        Zone::TopLeft => (l, t, x, y),
+        Zone::TopRight => (x, t, r, y),
+        Zone::BottomLeft => (l, y, x, b),
+        Zone::BottomRight => (x, y, r, b),
+        Zone::Max | Zone::Free | Zone::Min => (l, t, r, b),
+    }
+}
+
+/// Where a window goes from here with Win and an arrow, and how many screens to the side.
+pub fn next_zone(now: Zone, key: Arrow) -> (Zone, i32) {
+    use Zone::*;
+    match (key, now) {
+        (Arrow::Left, Left) => (Right, -1),
+        (Arrow::Left, TopLeft) => (TopRight, -1),
+        (Arrow::Left, BottomLeft) => (BottomRight, -1),
+        (Arrow::Left, Right) => (Free, 0),
+        (Arrow::Left, TopRight) => (TopLeft, 0),
+        (Arrow::Left, BottomRight) => (BottomLeft, 0),
+        (Arrow::Left, _) => (Left, 0),
+        (Arrow::Right, Right) => (Left, 1),
+        (Arrow::Right, TopRight) => (TopLeft, 1),
+        (Arrow::Right, BottomRight) => (BottomLeft, 1),
+        (Arrow::Right, Left) => (Free, 0),
+        (Arrow::Right, TopLeft) => (TopRight, 0),
+        (Arrow::Right, BottomLeft) => (BottomRight, 0),
+        (Arrow::Right, _) => (Right, 0),
+        (Arrow::Up, Left) => (TopLeft, 0),
+        (Arrow::Up, Right) => (TopRight, 0),
+        (Arrow::Up, BottomLeft) => (Left, 0),
+        (Arrow::Up, BottomRight) => (Right, 0),
+        (Arrow::Up, Min) => (Free, 0),
+        (Arrow::Up, _) => (Max, 0),
+        (Arrow::Down, Left) => (BottomLeft, 0),
+        (Arrow::Down, Right) => (BottomRight, 0),
+        (Arrow::Down, TopLeft) => (Left, 0),
+        (Arrow::Down, TopRight) => (Right, 0),
+        (Arrow::Down, Max | Top) => (Free, 0),
+        (Arrow::Down, _) => (Min, 0),
+    }
+}
+
+/// The largest tiles that fit: how many side by side, and their width. Tiles are 3 high to 4 wide.
+pub fn tiles(n: usize, cx: i32, cy: i32, sizes: &[i32]) -> (usize, i32) {
+    let fit = |w: i32| ((cx / w).max(1) as usize, (cy / (w * 3 / 4)).max(1) as usize);
+    let w = sizes.iter().copied().find(|w| fit(*w).0 * fit(*w).1 >= n).or(sizes.last().copied()).unwrap_or(200);
+    (fit(w).0.min(n.max(1)), w)
+}
+
+// ---- Calendar ----
+
+pub fn days_in_month(year: i32, month: i32) -> i32 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+/// 0 for Monday to 6 for Sunday.
+pub fn weekday(year: i32, month: i32, day: i32) -> i32 {
+    // Counting from March puts the leap day at the end of the year.
+    let (y, m) = if month < 3 { (year - 1, month + 9) } else { (year, month - 3) };
+    (y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + day - 1 + 2) % 7
+}
+pub fn add_months(year: i32, month: i32, by: i32) -> (i32, i32) {
+    let n = (year * 12 + month - 1 + by).clamp(1601 * 12, 9999 * 12 + 11);
+    (n / 12, n % 12 + 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,5 +335,29 @@ mod tests {
         assert_eq!(text_of_xml(x), "Fatura & \u{130}rsaliye\nAB&bogus\n");
         assert_eq!(line_with("bir\n  iki \u{130}rsaliye \nx", &fold("irsaliye")), Some("iki \u{130}rsaliye".into()));
         assert_eq!(line_with("bir", "iki"), None);
+    }
+
+    #[test]
+    fn placing_windows() {
+        let screen = (0, 40, 1921, 1080);
+        assert_eq!(zone_rect(Zone::TopRight, screen), (960, 40, 1921, 560));
+        // Going round with the arrows
+        assert_eq!(next_zone(Zone::Free, Arrow::Left), (Zone::Left, 0));
+        assert_eq!(next_zone(Zone::Left, Arrow::Up), (Zone::TopLeft, 0));
+        assert_eq!(next_zone(Zone::TopLeft, Arrow::Right), (Zone::TopRight, 0));
+        assert_eq!(next_zone(Zone::Right, Arrow::Right), (Zone::Left, 1));
+        assert_eq!(next_zone(Zone::Max, Arrow::Down), (Zone::Free, 0));
+        assert_eq!(next_zone(Zone::Free, Arrow::Down), (Zone::Min, 0));
+        assert_eq!(tiles(3, 1000, 700, &[240, 160]), (3, 240));
+        assert_eq!(tiles(20, 1000, 700, &[240, 160]), (6, 160));
+        assert_eq!(tiles(0, 1000, 700, &[240]), (1, 240));
+    }
+
+    #[test]
+    fn calendar() {
+        assert_eq!((days_in_month(2024, 2), days_in_month(2100, 2), days_in_month(2026, 12)), (29, 28, 31));
+        assert_eq!(weekday(2026, 12, 28), 0); // a Monday
+        assert_eq!((weekday(2000, 2, 29), weekday(2000, 3, 1)), (1, 2));
+        assert_eq!((add_months(2026, 12, 1), add_months(2026, 1, -1)), ((2027, 1), (2025, 12)));
     }
 }

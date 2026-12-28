@@ -180,6 +180,9 @@ fn start(target: &OsStr, args: &OsStr, dir: Option<&Path>) -> Result<(), Error> 
 }
 
 /// Keeps a short local record, because these failures depend on the PC they happen on.
+pub fn note_failure(line: &str) {
+    note(line);
+}
 fn note(line: &str) {
     use std::io::Write;
     let Some(dir) = std::env::var_os("LOCALAPPDATA") else { return };

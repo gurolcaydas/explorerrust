@@ -41,6 +41,8 @@ pub fn run(pid: u32, bottom: bool) {
         _ = GetExitCodeProcess(p, &mut code);
         _ = CloseHandle(p);
     }
+    // However it ended, windows on its other desktops must not stay hidden.
+    crate::spaces::restore_saved();
     // Crashes end with an error status such as 0xC0000005, everything else with a small number.
     if code < 0xC000_0000 {
         return;

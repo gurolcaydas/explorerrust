@@ -7,7 +7,8 @@ use crate::launcher::{self, Action};
 use crate::popup::*;
 use crate::status::{self, Status};
 use crate::util::*;
-use crate::{keys, settings, tray, update, watch};
+use crate::logic::{Arrow, Zone};
+use crate::{calendar, keys, notify, settings, snap, spaces, switcher, tray, update, watch};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 use windows::core::{w, BOOL, PCWSTR};
@@ -38,6 +39,9 @@ const PREVIEW_CLICKED: u32 = WM_APP + 5;
 const PIN_ICON: u32 = WM_APP + 6;
 const UPDATE_FOUND: u32 = WM_APP + 7;
 const UPDATE_GO: u32 = WM_APP + 8;
+const SWITCH: u32 = WM_APP + 9;
+const NOTES: u32 = WM_APP + 10;
+const NOTE_CLICKED: u32 = WM_APP + 11;
 /// Set on PIN_ICON when it carries an icon instead of a bitmap.
 const PLAIN_ICON: usize = 1 << 31;
 const TICK: usize = 1;
@@ -79,6 +83,9 @@ enum Spot {
     Files,
     Pin(usize),
     Window(isize),
+    /// A virtual desktop, and the button that adds one.
+    Space(usize),
+    AddSpace,
     Tray(usize),
     Network,
     Volume,
@@ -123,6 +130,8 @@ struct Shared {
     /// Seconds without Explorer. We take over its tray and desktop only once it stays away.
     away: Cell<i32>,
     minimized: RefCell<Vec<isize>>,
+    /// The apps behind the latest notifications.
+    notes: RefCell<Vec<String>>,
     shell_hook: u32,
     explorer_restarted: u32,
 }
@@ -183,7 +192,7 @@ pub fn run(bottom: bool) {
                 bars: Default::default(), wins: Default::default(), active: Default::default(),
                 clock: Default::default(), status: Default::default(), pins: Default::default(),
                 pins_version: Cell::new(0), applied: RefCell::new(settings::get()), with_explorer: Cell::new(true), away: Cell::new(0),
-                minimized: Default::default(), shell_hook: RegisterWindowMessageW(w!("SHELLHOOK")),
+                minimized: Default::default(), notes: Default::default(), shell_hook: RegisterWindowMessageW(w!("SHELLHOOK")),
                 explorer_restarted: RegisterWindowMessageW(w!("TaskbarCreated")),
             });
         });
@@ -197,11 +206,13 @@ pub fn run(bottom: bool) {
         let ours = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
         _ = RegisterHotKey(Some(control), 1, ours, VK_SPACE.0 as u32);
         _ = RegisterHotKey(Some(control), 2, ours, VK_V.0 as u32);
+        spaces::restore_saved();
+        snap_keys(settings::get().snap_keys);
         _ = AddClipboardFormatListener(control);
         launcher::create();
         status::watch(control, STATUS);
-        keys::enable(settings::get().win_key);
-        keys::start(control, TOGGLE);
+        keys::enable(settings::get().win_key, settings::get().alt_tab);
+        keys::start(control, TOGGLE, SWITCH);
         update::watch(control, UPDATE_FOUND);
         watch::start(bottom);
         if watch::restarted() {
@@ -336,7 +347,35 @@ fn release_space() {
 
 // ---- Standing in for Explorer ----
 
-const EXPLORER_KEYS: [(i32, VIRTUAL_KEY); 3] = [(10, VK_E), (11, VK_R), (12, VK_D)];
+const EXPLORER_KEYS: [(i32, HOT_KEY_MODIFIERS, VIRTUAL_KEY); 13] = [
+    (10, MOD_WIN, VK_E), (11, MOD_WIN, VK_R), (12, MOD_WIN, VK_D),
+    (20, MOD_WIN, VK_LEFT), (21, MOD_WIN, VK_RIGHT), (22, MOD_WIN, VK_UP), (23, MOD_WIN, VK_DOWN),
+    (24, WIN_SHIFT, VK_LEFT), (25, WIN_SHIFT, VK_RIGHT),
+    (30, WIN_CTRL, VK_LEFT), (31, WIN_CTRL, VK_RIGHT), (32, WIN_CTRL, VK_D), (33, WIN_CTRL, VK_F4),
+];
+const WIN_SHIFT: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_SHIFT.0);
+const WIN_CTRL: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_CONTROL.0);
+/// Where Ctrl+Alt and the keys 1 to 9 of the number pad put a window.
+const PAD: [Zone; 9] = [
+    Zone::BottomLeft, Zone::Bottom, Zone::BottomRight, Zone::Left, Zone::Max, Zone::Right, Zone::TopLeft, Zone::Top, Zone::TopRight,
+];
+
+fn snap_keys(on: bool) {
+    let control = with(|s| Some(s.control)).unwrap_or_default();
+    for i in 0..PAD.len() {
+        unsafe {
+            _ = if on {
+                RegisterHotKey(Some(control), 41 + i as i32, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_NUMPAD1.0 as u32 + i as u32)
+            } else {
+                UnregisterHotKey(Some(control), 41 + i as i32)
+            };
+        }
+    }
+}
+
+fn spaces_on() -> bool {
+    standing_in() && settings::get().spaces
+}
 
 fn standing_in() -> bool {
     tray::active()
@@ -353,8 +392,11 @@ fn take_over() {
         }
     }
     let control = with(|s| Some(s.control)).unwrap_or_default();
-    for (id, k) in EXPLORER_KEYS {
-        unsafe { _ = RegisterHotKey(Some(control), id, MOD_WIN | MOD_NOREPEAT, k.0 as u32) };
+    for (id, with, k) in EXPLORER_KEYS {
+        unsafe { _ = RegisterHotKey(Some(control), id, with | MOD_NOREPEAT, k.0 as u32) };
+    }
+    if settings::get().notifications {
+        notify::start(control, NOTES);
     }
     redraw_all();
 }
@@ -363,8 +405,10 @@ fn step_aside() {
     if standing_in() {
         tray::stop();
         desktop::hide();
+        spaces::end();
+        notify::stop();
         let control = with(|s| Some(s.control)).unwrap_or_default();
-        for (id, _) in EXPLORER_KEYS {
+        for (id, _, _) in EXPLORER_KEYS {
             unsafe { _ = UnregisterHotKey(Some(control), id) };
         }
         redraw_all();
@@ -420,9 +464,42 @@ pub fn toast(title: &str, body: &str, reply: Option<(HWND, u32, usize, isize)>) 
     }
 }
 
+/// Shows what apps have to say, unless something fills the whole screen.
+fn show_notes(control: HWND) {
+    let new = notify::take();
+    if !standing_in() || bars().iter().any(|b| b.primary && b.behind.get()) {
+        return;
+    }
+    for n in new {
+        let at = with(|s| {
+            let mut v = s.notes.borrow_mut();
+            v.push(n.id.clone());
+            v.len() - 1
+        });
+        let (title, body) = match (n.app.is_empty(), n.text.split_once('\n')) {
+            (true, Some((t, b))) => (t.to_string(), b.to_string()),
+            _ => (n.app.clone(), n.text.clone()),
+        };
+        toast(&title, &body, Some((control, NOTE_CLICKED, at, 0)));
+    }
+}
+/// Opens the app that a notification came from.
+fn open_note(at: usize) {
+    let Some(id) = with(|s| s.notes.borrow().get(at).cloned()).filter(|i| !i.is_empty()) else { return };
+    let open = with(|s| s.wins.borrow().iter().find(|w| w.id == id).map(|w| w.hwnd));
+    match (open, launcher::find_app("", &id)) {
+        (Some(h), _) => switcher::activate(h),
+        (None, Some(a)) => {
+            let running = with(|s| s.wins.borrow().iter().find(|w| belongs_to(w, &a)).map(|w| w.hwnd));
+            running.map_or_else(|| launch(a), switcher::activate);
+        }
+        _ => {}
+    }
+}
+
 // ---- Windows ----
 
-fn belongs_on_bar(h: HWND) -> bool {
+pub fn belongs_on_bar(h: HWND) -> bool {
     unsafe {
         if !IsWindowVisible(h).as_bool() {
             return false;
@@ -446,6 +523,24 @@ extern "system" fn collect(h: HWND, lp: LPARAM) -> BOOL {
         unsafe { (*(lp.0 as *mut Vec<HWND>)).push(h) };
     }
     true.into()
+}
+
+/// Every window a person can switch to, the front one first.
+pub fn windows_in_order() -> Vec<HWND> {
+    let mut v: Vec<HWND> = Vec::new();
+    unsafe { _ = EnumWindows(Some(collect), LPARAM(&mut v as *mut _ as isize)) };
+    v
+}
+
+fn draw_icon(dc: HDC, i: &Icon, x: i32, y: i32, size: i32) {
+    match i {
+        Icon::Icon(h) => unsafe { _ = DrawIconEx(dc, x, y, *h, size, size, 0, None, DI_NORMAL) },
+        Icon::Bitmap(h) => draw_bitmap(dc, *h, x, y, size),
+        Icon::None => round(dc, &rect(x, y, size, size), size / 5, line()),
+    }
+}
+pub fn draw_window_icon(dc: HDC, h: HWND, x: i32, y: i32, size: i32) {
+    with(|s| draw_icon(dc, s.wins.borrow().iter().find(|w| w.hwnd == h).map_or(&Icon::None, |w| &w.icon), x, y, size));
 }
 
 /// Brings the window list and clock up to date. `renew` also reloads that window's icon.
@@ -503,6 +598,7 @@ fn sync(renew: HWND) {
 }
 
 fn tick() {
+    spaces::sweep();
     sync(HWND::default());
     if tray::sweep() {
         redraw_all();
@@ -720,6 +816,14 @@ fn spots(b: &Bar) -> Vec<(Spot, RECT)> {
             }
         }
     }
+    if b.primary && spaces_on() {
+        if spaces::count() < spaces::MOST {
+            take(Spot::AddSpace, s(24));
+        }
+        for i in (0..spaces::count()).rev() {
+            take(Spot::Space(i), s(24));
+        }
+    }
     let right = right - s(8);
     let mut left = s(96);
     for i in 0..with(|x| x.pins.borrow().len()) {
@@ -758,11 +862,7 @@ fn draw(b: &Bar, dc: HDC, r: RECT) {
         let wins = x.wins.borrow();
         let pins = x.pins.borrow();
         let clock = x.clock.borrow();
-        let picture = |i: &Icon, px: i32, y: i32, size: i32| match i {
-            Icon::Icon(h) => unsafe { _ = DrawIconEx(dc, px, y, *h, size, size, 0, None, DI_NORMAL) },
-            Icon::Bitmap(h) => draw_bitmap(dc, *h, px, y, size),
-            Icon::None => round(dc, &rect(px, y, size, size), s(4), line()),
-        };
+        let picture = |i: &Icon, px: i32, y: i32, size: i32| draw_icon(dc, i, px, y, size);
         for (spot, r) in spots(b) {
             let hot = b.hover.get() == Some(spot);
             let mid = |size: i32| (r.top + r.bottom - size) / 2;
@@ -810,6 +910,13 @@ fn draw(b: &Bar, dc: HDC, r: RECT) {
                         unsafe { _ = DrawIconEx(dc, center(s(16)), mid(s(16)), *icon, s(16), s(16), 0, None, DI_NORMAL) };
                     }
                 }
+                Spot::Space(i) => {
+                    let on = i == spaces::current();
+                    let r = rect(r.left + s(1), mid(s(22)), s(22), s(22));
+                    round(dc, &r, s(6), if on { accent() } else if hot { hover() } else { field() });
+                    text(dc, b.small, &(i + 1).to_string(), r, if on { rgb(255, 255, 255) } else { ink() }, DT_CENTER);
+                }
+                Spot::AddSpace => text(dc, b.font, "+", r, muted(), DT_CENTER),
                 Spot::Network => status::draw_network(dc, b.hwnd, r, x.status.get().net, ink()),
                 Spot::Volume => status::draw_volume(dc, b.hwnd, r, x.status.get().volume, ink()),
                 Spot::Battery => text(dc, b.small, &clock[2], r, muted(), DT_CENTER),
@@ -895,6 +1002,8 @@ fn show_hover_tip(b: &Bar) {
         Spot::Start => "Search and apps".into(),
         Spot::Files => "File manager".into(),
         Spot::Pin(i) => with(|s| s.pins.borrow().get(i).map(|p| p.0.name.clone())).unwrap_or_default(),
+        Spot::Space(i) => format!("Desktop {}", i + 1),
+        Spot::AddSpace => "New desktop".into(),
         Spot::Tray(i) => tray::visible().into_iter().find(|t| t.0 == i).map(|t| t.2).unwrap_or_default(),
         Spot::Network => match with(|s| s.status.get()).net {
             status::Net::Off => "Not connected".into(),
@@ -918,6 +1027,15 @@ fn show_hover_tip(b: &Bar) {
     }
 }
 
+/// Does something with the virtual desktops, then shows the result.
+fn space(change: impl FnOnce()) {
+    if spaces_on() {
+        change();
+        tick();
+        redraw_all();
+    }
+}
+
 fn click(b: &Bar, spot: Spot, r: RECT) {
     hide_tip();
     match spot {
@@ -929,6 +1047,8 @@ fn click(b: &Bar, spot: Spot, r: RECT) {
             tick();
         }
         Spot::Tray(_) => {}
+        Spot::Space(i) => space(|| spaces::go(i)),
+        Spot::AddSpace => space(spaces::add),
         Spot::Network => {
             let mut p = POINT::default();
             unsafe { _ = GetCursorPos(&mut p) };
@@ -936,7 +1056,7 @@ fn click(b: &Bar, spot: Spot, r: RECT) {
         }
         Spot::Volume => status::show_slider(screen_rect(b.hwnd, r)),
         Spot::Battery => open("ms-settings:batterysaver", "", None),
-        Spot::Clock => open("ms-settings:dateandtime", "", None),
+        Spot::Clock => calendar::toggle(screen_rect(b.hwnd, r)),
     }
 }
 
@@ -951,7 +1071,16 @@ fn right_click(b: &Bar, spot: Option<Spot>) {
                 Some(a) if is_pinned(a) => "Unpin from the taskbar",
                 _ => "Pin to the taskbar",
             };
-            match menu(h, &[(1, if small { "Restore" } else { "Minimize" }), (3, pin), (0, ""), (2, "Close")]) {
+            let places: Vec<(usize, String)> = if spaces_on() {
+                (0..spaces::count()).filter(|i| *i != spaces::current()).map(|i| (100 + i, format!("Move to desktop {}", i + 1))).collect()
+            } else {
+                Vec::new()
+            };
+            let mut items = vec![(1, if small { "Restore" } else { "Minimize" }), (3, pin)];
+            items.extend(places.iter().map(|p| (p.0, p.1.as_str())));
+            items.extend([(0, ""), (2, "Close")]);
+            match menu(h, &items) {
+                i @ 100.. => space(|| spaces::send(w, i - 100)),
                 1 => unsafe { _ = ShowWindowAsync(w, if small { SW_RESTORE } else { SW_MINIMIZE }) },
                 2 => unsafe { _ = PostMessageW(Some(w), WM_CLOSE, WPARAM(0), LPARAM(0)) },
                 3 => app.iter().for_each(toggle_pin),
@@ -974,6 +1103,12 @@ fn right_click(b: &Bar, spot: Option<Spot>) {
             _ => {}
         },
         Some(Spot::Tray(_)) => {}
+        Some(Spot::Space(i)) => {
+            let last = spaces::count() < 2;
+            if menu(h, &[(if last { 0 } else { 1 }, "Close this desktop, keep its windows")]) == 1 {
+                space(|| spaces::remove(i));
+            }
+        }
         _ => {
             let mut items: Vec<(usize, &str)> = Vec::new();
             for (i, (a, name)) in launcher::ACTIONS.iter().enumerate().filter(|a| launcher::offered(a.1 .0)) {
@@ -1073,13 +1208,24 @@ fn apply_settings() {
     settings::load();
     let new = settings::get();
     let mut old = with(|s| Some(s.applied.replace(new.clone()))).unwrap_or_default();
-    // These two only matter to the file manager.
-    (old.thumbnails, old.preview_pane) = (new.thumbnails, new.preview_pane);
+    // These only matter to the file manager.
+    (old.thumbnails, old.preview_pane, old.folder_sizes) = (new.thumbnails, new.preview_pane, new.folder_sizes);
     crate::settings_ui::refresh();
     if old == new {
         return;
     }
-    keys::enable(new.win_key);
+    keys::enable(new.win_key, new.alt_tab);
+    if old.snap_keys != new.snap_keys {
+        snap_keys(new.snap_keys);
+    }
+    if !new.spaces {
+        spaces::end();
+    }
+    if !new.notifications {
+        notify::stop();
+    } else if standing_in() {
+        notify::start(with(|s| Some(s.control)).unwrap_or_default(), NOTES);
+    }
     if standing_in() {
         if settings::get().desktop && desktop::visible() {
             desktop::refresh();
@@ -1118,9 +1264,20 @@ extern "system" fn control_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 10 => open_file_manager(None),
                 11 => toggle_launcher(None),
                 12 => show_desktop(),
+                20..=23 => snap::arrow([Arrow::Left, Arrow::Right, Arrow::Up, Arrow::Down][wp.0 - 20]),
+                24 => snap::to_monitor(-1),
+                25 => snap::to_monitor(1),
+                30 => space(|| spaces::step(-1)),
+                31 => space(|| spaces::step(1)),
+                32 => space(spaces::add),
+                33 => space(|| spaces::remove(spaces::current())),
+                41..=49 => snap::place(PAD[wp.0 - 41]),
                 _ => {}
             },
             TOGGLE => toggle_launcher(None),
+            SWITCH => switcher::command(wp.0),
+            NOTES => show_notes(h),
+            NOTE_CLICKED => open_note(wp.0),
             STATUS => {
                 with(|s| s.status.set(Status::unpack(wp.0)));
                 redraw_all();

@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 type Switch = (&'static str, &'static str, fn(&mut Settings) -> &mut bool);
 
-const SWITCHES: [Switch; 12] = [
+const SWITCHES: [Switch; 16] = [
     ("Taskbar at the bottom", "Otherwise it sits at the top", |s| &mut s.bottom),
     ("Taskbar on every monitor", "Otherwise only on the main one", |s| &mut s.all_monitors),
     ("Each taskbar shows its own windows", "Only matters with several monitors", |s| &mut s.own_windows),
@@ -25,6 +25,10 @@ const SWITCHES: [Switch; 12] = [
     ("Desktop icons", "On that desktop", |s| &mut s.desktop_icons),
     ("Thumbnails in the file manager", "Large pictures instead of a list", |s| &mut s.thumbnails),
     ("Preview pane in the file manager", "Alt+P switches it too", |s| &mut s.preview_pane),
+    ("Window switcher with previews", "On Alt+Tab, instead of the one in Windows", |s| &mut s.alt_tab),
+    ("Place windows with the number pad", "Ctrl+Alt+4 is the left half, 7 the top left corner\u{2026}", |s| &mut s.snap_keys),
+    ("Notifications from apps", "Only while Windows Explorer is closed", |s| &mut s.notifications),
+    ("Virtual desktops", "Only while Windows Explorer is closed", |s| &mut s.spaces),
     ("Folder sizes in the file manager", "Added up in the background", |s| &mut s.folder_sizes),
     ("Look for new versions", "Once a day, on GitHub. You choose when to install", |s| &mut s.updates),
 ];

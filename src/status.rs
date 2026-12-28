@@ -1,6 +1,7 @@
-//! Volume and network: a background check, a volume slider and a list of known Wi-Fi networks.
+//! Volume and network: a background check, a volume slider with media buttons and a list of known Wi-Fi networks.
 
 use crate::util::*;
+use crate::media::{self, Ask};
 use std::cell::Cell;
 use windows::core::w;
 use windows::Win32::Foundation::*;
@@ -120,6 +121,11 @@ pub fn watch(to: HWND, message: u32) {
 
 thread_local!(static SLIDER: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) });
 
+/// The player told us something new.
+const PLAYING: u32 = WM_APP + 1;
+/// Height of the part for the player, above the slider.
+const PLAYER: i32 = 64;
+
 pub fn show_slider(anchor: RECT) {
     unsafe {
         let mut h = SLIDER.get();
@@ -138,7 +144,9 @@ pub fn show_slider(anchor: RECT) {
             return;
         }
         _ = SetWindowPos(h, None, anchor.left, anchor.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        crate::popup::place(h, anchor, scale(h, 280), scale(h, 56));
+        crate::popup::place(h, anchor, scale(h, 320), scale(h, 56 + PLAYER));
+        media::ask(Ask::Look, h, PLAYING);
+        SetTimer(Some(h), 1, 1000, None);
         _ = SetForegroundWindow(h);
     }
 }
@@ -146,7 +154,15 @@ pub fn show_slider(anchor: RECT) {
 fn track(h: HWND) -> RECT {
     let r = client(h);
     let s = |v| scale(h, v);
-    RECT { left: s(50), right: r.right - s(58), top: r.bottom / 2 - s(2), bottom: r.bottom / 2 + s(2) }
+    RECT { left: s(50), right: r.right - s(58), top: r.bottom - s(30), bottom: r.bottom - s(26) }
+}
+
+/// Previous, play or pause, next.
+fn player_buttons(h: HWND) -> [(Ask, RECT); 3] {
+    let s = |v| scale(h, v);
+    let r = client(h);
+    let at = |i: i32| rect(r.right - s(118) + s(36) * i, s(17), s(32), s(32));
+    [(Ask::Previous, at(0)), (Ask::PlayPause, at(1)), (Ask::Next, at(2))]
 }
 
 extern "system" fn slider_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -162,22 +178,53 @@ extern "system" fn slider_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 fill(dc, &r, line());
                 fill(dc, &RECT { left: 1, top: 1, right: r.right - 1, bottom: r.bottom - 1 }, panel());
                 let font = make_font(h, 13, 400);
+                let now = media::now();
+                let wide = r.right - s(118) - s(26);
+                match &now {
+                    Some(p) => {
+                        text(dc, font, &p.title, rect(s(18), s(13), wide, s(22)), ink(), DT_LEFT);
+                        text(dc, font, &p.artist, rect(s(18), s(34), wide, s(20)), muted(), DT_LEFT);
+                    }
+                    None => text(dc, font, "Nothing is playing", rect(s(18), s(17), wide, s(32)), muted(), DT_LEFT),
+                }
+                let on = now.is_some_and(|p| p.on);
+                for (a, b) in player_buttons(h) {
+                    round(dc, &b, s(16), if a == Ask::PlayPause { accent() } else { hover() });
+                    let (glyph, plain) = match a {
+                        Ask::Previous => ("\u{e892}", "|<"),
+                        Ask::Next => ("\u{e893}", ">|"),
+                        _ if on => ("\u{e769}", "||"),
+                        _ => ("\u{e768}", ">"),
+                    };
+                    symbol(dc, h, b, glyph, plain, if a == Ask::PlayPause { rgb(255, 255, 255) } else { ink() });
+                }
+                fill(dc, &rect(s(18), s(PLAYER), r.right - s(36), 1), line());
+                let r = RECT { top: s(PLAYER), ..r };
+                let mid = (r.top + r.bottom) / 2;
                 match volume() {
                     Some((v, mute)) => {
-                        draw_volume(dc, h, rect(0, 0, s(50), r.bottom), Some((v, mute)), ink());
+                        draw_volume(dc, h, RECT { right: s(50), ..r }, Some((v, mute)), ink());
                         let t = track(h);
                         round(dc, &t, s(4), line());
                         let x = t.left + (t.right - t.left) * v as i32 / 100;
                         round(dc, &RECT { right: x, ..t }, s(4), if mute { muted() } else { accent() });
                         let k = s(7);
-                        round(dc, &rect(x - k, r.bottom / 2 - k, 2 * k, 2 * k), 2 * k, if mute { muted() } else { accent() });
-                        text(dc, font, &format!("{v}%"), rect(r.right - s(52), 0, s(42), r.bottom), ink(), DT_RIGHT);
+                        round(dc, &rect(x - k, mid - k, 2 * k, 2 * k), 2 * k, if mute { muted() } else { accent() });
+                        text(dc, font, &format!("{v}%"), RECT { left: r.right - s(52), right: r.right - s(10), ..r }, ink(), DT_RIGHT);
                     }
                     None => text(dc, font, "No sound device", RECT { left: s(16), ..r }, muted(), DT_LEFT),
                 }
                 _ = DeleteObject(font.into());
             }),
             WM_ERASEBKGND => return LRESULT(1),
+            WM_LBUTTONDOWN if hi(lp.0) < s(PLAYER) => {
+                if let Some((a, _)) = player_buttons(h).into_iter().find(|b| inside(&b.1, lo(lp.0), hi(lp.0))) {
+                    media::ask(a, h, PLAYING);
+                }
+            }
+            PLAYING => redraw(h),
+            WM_TIMER if IsWindowVisible(h).as_bool() => media::ask(Ask::Look, h, PLAYING),
+            WM_TIMER => _ = KillTimer(Some(h), 1),
             WM_LBUTTONDOWN if lo(lp.0) < s(42) => {
                 toggle_mute();
                 redraw(h);

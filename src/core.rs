@@ -287,6 +287,12 @@ pub struct Settings {
     /// Look for new versions once a day.
     pub updates: bool,
     pub folder_sizes: bool,
+    pub alt_tab: bool,
+    /// Ctrl+Alt and the number pad place windows.
+    pub snap_keys: bool,
+    pub notifications: bool,
+    /// Our own virtual desktops, while Explorer is closed.
+    pub spaces: bool,
     pub pins: Vec<App>,
 }
 
@@ -308,19 +314,20 @@ impl Default for Settings {
         Settings {
             light: false, accent: 0xE2703E, bottom: false, win_key: true, all_monitors: true, own_windows: true,
             previews: true, desktop: true, desktop_icons: true, clipboard: true, thumbnails: false,
-            preview_pane: false, updates: true, folder_sizes: false, pins: Vec::new(),
+            preview_pane: false, updates: true, folder_sizes: false, alt_tab: true, snap_keys: true, notifications: true, spaces: true, pins: Vec::new(),
         }
     }
 }
 
 impl Settings {
-    fn flags(&mut self) -> [(&'static str, &mut bool); 13] {
+    fn flags(&mut self) -> [(&'static str, &mut bool); 17] {
         [
             ("light", &mut self.light), ("bottom", &mut self.bottom), ("win_key", &mut self.win_key),
             ("all_monitors", &mut self.all_monitors), ("own_windows", &mut self.own_windows),
             ("previews", &mut self.previews), ("desktop", &mut self.desktop),
             ("desktop_icons", &mut self.desktop_icons), ("clipboard", &mut self.clipboard),
-            ("thumbnails", &mut self.thumbnails), ("preview_pane", &mut self.preview_pane), ("updates", &mut self.updates), ("folder_sizes", &mut self.folder_sizes),
+            ("thumbnails", &mut self.thumbnails), ("preview_pane", &mut self.preview_pane), ("updates", &mut self.updates), ("folder_sizes", &mut self.folder_sizes), ("alt_tab", &mut self.alt_tab), ("snap_keys", &mut self.snap_keys),
+            ("notifications", &mut self.notifications), ("spaces", &mut self.spaces),
         ]
     }
 

@@ -16,13 +16,17 @@ To remove it, delete the file and that settings folder. If it ever crashes, the 
 ## What is on the taskbar
 
 One bar per monitor, with pinned apps, open windows with live previews, tray icons (while Explorer is closed), network,
-volume, battery and clock. Right-click a window button or an app in search to pin it. Choose the theme, colour, position
+volume, battery and clock. The volume button also has play, next and previous; the clock opens a calendar. Right-click a window button or an app in search to pin it. Choose the theme, colour, position
 and everything else under **ExplorerRust settings** in the start button's right-click menu.
 
 ## With Explorer closed
 
-After about four seconds without Explorer, this program shows tray icons and the desktop (wallpaper and icons) itself.
+After about four seconds without Explorer, this program shows tray icons, apps' notifications and the desktop (wallpaper
+and icons) itself, and offers its own virtual desktops: the numbers next to the tray, with **+** for a new one.
 It hands them back as soon as Explorer returns.
+
+Windows on another of these desktops are only hidden. They come back when you quit, when Explorer returns, or when the
+program starts again after a crash. If Windows doesn't let the program read notifications, `launch.log` says so.
 
 Normal programs start without Explorer. Store apps and Windows settings need it, because Windows itself runs them
 through Explorer. Right-click the start button and choose **Start Windows Explorer** to bring it back.
@@ -32,7 +36,11 @@ If the screen is ever empty: `Ctrl+Shift+Esc`, then File, Run new task, `explore
 ## Keys
 
 - Anywhere: the Windows key or `Ctrl+Alt+Space` opens search, `Ctrl+Alt+V` opens the clipboard history
-- With Explorer closed: `Win+E` files, `Win+R` search, `Win+D` desktop
+- Anywhere: `Alt+Tab` switches windows with previews. `Ctrl+Alt` and the number pad place a window: `4` and `6` are the left
+  and right half, `8` and `2` top and bottom, `7 9 1 3` the corners, `5` the whole screen
+- With Explorer closed: `Win+E` files, `Win+R` search, `Win+D` desktop, `Win` and arrows to place a window, `Win+Shift` and
+  left or right to send it to the next monitor, `Win+Ctrl+D` new desktop, `Win+Ctrl` and left or right to change desktop,
+  `Win+Ctrl+F4` to close it. While Explorer runs, Windows does these itself
 - Search: `Enter` opens, `Ctrl+Enter` shows the file in its folder, `Esc` closes. Sums work too: `12,5*4+10%`
 - Taskbar: click switches or minimizes, middle-click closes, right-click shows a menu
 - Files: `Ctrl+T` new tab, `Ctrl+W` close tab, `Ctrl+Tab` next tab (middle-click a folder for a new tab), `Alt+P` preview,
