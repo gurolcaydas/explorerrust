@@ -188,7 +188,8 @@ fn use_item(item: Item) {
             let v = SWITCHES[i].2(s);
             *v = !*v;
         }),
-        Item::Startup => watch::start_with_windows(!watch::starts_with_windows()),
+        Item::Startup if watch::starts_with_windows() => watch::start_with_windows(None),
+        Item::Startup => _ = std::env::current_exe().map(|e| watch::start_with_windows(Some(&e))),
         Item::Custom => {
             let mut h = HWND::default();
             with(|u| h = u.hwnd.get());

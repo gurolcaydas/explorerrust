@@ -4,6 +4,18 @@ A small Windows 10 shell written in Rust: taskbar, search and file manager in on
 It runs beside Explorer and does not register itself as the Windows shell.
 Your own choices are kept in `%APPDATA%\ExplorerRust\settings.txt`.
 
+## Installing
+
+Run `ExplorerRust-Setup.exe`. It installs for you only, without administrator rights, into
+`%LOCALAPPDATA%\Programs\ExplorerRust`, and adds **ExplorerRust** and **ExplorerRust Files** to the Start menu. Running a
+newer setup replaces the older version and keeps your settings. Remove it under Windows **Settings, Apps**.
+The program isn't signed, so Windows may show a blue warning: **More info**, then **Run anyway**.
+
+The setup is the same program under another name: `explorer-rust.exe` also runs from any folder without installing.
+`--install` and `--uninstall` do the same from a command line, and `--quiet` leaves out the questions.
+
+## Starting it by hand
+
 | Start it with | What you get |
 |---|---|
 | `explorer-rust.exe` | Taskbar at the top of the screen |
@@ -11,7 +23,7 @@ Your own choices are kept in `%APPDATA%\ExplorerRust\settings.txt`.
 | `explorer-rust.exe --files [folder]` | Only the file manager |
 
 To stop it, right-click the start button and choose **Quit ExplorerRust**.
-To remove it, delete the file and that settings folder. If it ever crashes, the reason is in `%LOCALAPPDATA%\ExplorerRust\crash.log`.
+If you didn't install it, delete the file and that settings folder to remove it. If it ever crashes, the reason is in `%LOCALAPPDATA%\ExplorerRust\crash.log`.
 
 ## What is on the taskbar
 

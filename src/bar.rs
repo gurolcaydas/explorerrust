@@ -215,6 +215,7 @@ pub fn run(bottom: bool) {
         keys::start(control, TOGGLE, SWITCH);
         update::watch(control, UPDATE_FOUND);
         watch::start(bottom);
+        crate::install::refresh();
         if watch::restarted() {
             toast("ExplorerRust was restarted", "It had stopped unexpectedly. The reason is in crash.log.", None);
         }

@@ -42,6 +42,8 @@ mod undo;
 #[cfg(windows)]
 mod update;
 #[cfg(windows)]
+mod install;
+#[cfg(windows)]
 mod watch;
 #[cfg(windows)]
 mod find;
@@ -81,6 +83,9 @@ fn main() {
             let pid = args.get(1).and_then(|a| a.to_str()?.parse().ok());
             watch::run(pid.unwrap_or(0), args.get(2).is_some_and(|a| a == "--bottom"))
         }
+        Some("--install") => install::install(args.iter().any(|a| a == "--quiet")),
+        Some("--uninstall") => install::uninstall(args.iter().any(|a| a == "--quiet")),
+        None if install::is_setup() => install::install(false),
         None => bar::run(false),
         Some(_) => {
             util::message(

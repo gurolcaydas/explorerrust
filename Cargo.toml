@@ -1,6 +1,6 @@
 [package]
 name = "explorer-rust"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 description = "A small Windows shell in Rust: taskbar, launcher, search and file manager"
 

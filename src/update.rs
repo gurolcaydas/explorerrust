@@ -109,7 +109,7 @@ fn program_in(zip: Vec<u8>) -> Option<Vec<u8>> {
 }
 
 /// Swaps the program file. A running program can be renamed but not replaced, so it steps aside first.
-fn swap(exe: &Path, new: &[u8]) -> std::io::Result<()> {
+pub fn swap(exe: &Path, new: &[u8]) -> std::io::Result<()> {
     let (fresh, old) = (exe.with_extension("new.exe"), exe.with_extension("old.exe"));
     std::fs::write(&fresh, new)?;
     if old.exists() {
@@ -124,11 +124,9 @@ fn swap(exe: &Path, new: &[u8]) -> std::io::Result<()> {
 }
 
 /// Removes what the last update left behind.
-fn clean_up() {
-    if let Ok(exe) = std::env::current_exe() {
-        _ = std::fs::remove_file(exe.with_extension("old.exe"));
-        _ = std::fs::remove_file(exe.with_extension("new.exe"));
-    }
+pub fn clean_up(exe: &Path) {
+    _ = std::fs::remove_file(exe.with_extension("old.exe"));
+    _ = std::fs::remove_file(exe.with_extension("new.exe"));
 }
 
 fn install(bottom: bool) -> Result<(), String> {
@@ -162,7 +160,8 @@ pub fn watch(to: HWND, msg: u32) {
     let to = raw(to);
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(if cfg!(debug_assertions) { 5 } else { 60 }));
-        clean_up(); // the version this one replaced has closed by now
+        // The version this one replaced has closed by now.
+        _ = std::env::current_exe().map(|e| clean_up(&e));
         loop {
             if crate::settings::get().updates && matches!(check(), Ok(Some(_))) {
                 unsafe { _ = PostMessageW(Some(hwnd(to)), msg, WPARAM(0), LPARAM(0)) };
