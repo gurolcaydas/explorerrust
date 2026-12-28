@@ -211,6 +211,8 @@ pub struct Entry {
     /// Windows FILETIME ticks, 0 when unknown.
     pub modified: u64,
     pub kind: String,
+    /// In the list of duplicates: which set of equal files, and whether it is an extra one.
+    pub copy: Option<(u32, bool)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -284,6 +286,7 @@ pub struct Settings {
     pub preview_pane: bool,
     /// Look for new versions once a day.
     pub updates: bool,
+    pub folder_sizes: bool,
     pub pins: Vec<App>,
 }
 
@@ -305,19 +308,19 @@ impl Default for Settings {
         Settings {
             light: false, accent: 0xE2703E, bottom: false, win_key: true, all_monitors: true, own_windows: true,
             previews: true, desktop: true, desktop_icons: true, clipboard: true, thumbnails: false,
-            preview_pane: false, updates: true, pins: Vec::new(),
+            preview_pane: false, updates: true, folder_sizes: false, pins: Vec::new(),
         }
     }
 }
 
 impl Settings {
-    fn flags(&mut self) -> [(&'static str, &mut bool); 12] {
+    fn flags(&mut self) -> [(&'static str, &mut bool); 13] {
         [
             ("light", &mut self.light), ("bottom", &mut self.bottom), ("win_key", &mut self.win_key),
             ("all_monitors", &mut self.all_monitors), ("own_windows", &mut self.own_windows),
             ("previews", &mut self.previews), ("desktop", &mut self.desktop),
             ("desktop_icons", &mut self.desktop_icons), ("clipboard", &mut self.clipboard),
-            ("thumbnails", &mut self.thumbnails), ("preview_pane", &mut self.preview_pane), ("updates", &mut self.updates),
+            ("thumbnails", &mut self.thumbnails), ("preview_pane", &mut self.preview_pane), ("updates", &mut self.updates), ("folder_sizes", &mut self.folder_sizes),
         ]
     }
 
@@ -706,7 +709,7 @@ mod tests {
     #[test]
     fn folders_stay_first_when_descending() {
         let e = |n: &str, d, size| Entry {
-            name: n.into(), path: n.into(), is_dir: d, hidden: false, size, modified: 0, kind: String::new(),
+            name: n.into(), path: n.into(), is_dir: d, hidden: false, size, modified: 0, kind: String::new(), copy: None,
         };
         let mut v = vec![e("a", false, 1), e("z", true, 0), e("b", false, 9)];
         sort_entries(&mut v, SortKey::Size, true);

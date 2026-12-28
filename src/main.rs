@@ -44,6 +44,10 @@ mod update;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
+mod find;
+#[cfg(windows)]
+mod zips;
+#[cfg(windows)]
 mod util;
 
 #[cfg(not(windows))]

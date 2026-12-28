@@ -1,6 +1,6 @@
 //! Rules behind undo, batch rename and updates, free of Windows calls so they can be tested anywhere.
 
-use crate::core::name_problem;
+use crate::core::{fold, name_problem};
 use std::collections::HashMap;
 
 /// What the Recycle Bin noted about one deleted item: where it was and when it went (FILETIME ticks).
@@ -92,6 +92,84 @@ pub fn parse_release(json: &[u8], home: &str) -> Option<(String, String, String)
     Some((version, url.to_string(), hash.to_lowercase()))
 }
 
+// ---- ZIP files ----
+
+/// Turns a name from an archive into folder and file names that are safe to create.
+/// None for names that try to climb out of the folder they are unpacked into.
+pub fn safe_parts(name: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for part in name.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".") {
+        if part == ".." {
+            return None;
+        }
+        let clean: String = part.chars().map(|c| if ":*?\"<>|".contains(c) || (c as u32) < 32 { '_' } else { c }).collect();
+        let clean = clean.trim_end_matches(['.', ' ']);
+        out.push(if name_problem(clean).is_some() { format!("_{clean}") } else { clean.to_string() });
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+// ---- Searching inside files ----
+
+/// The readable text of Word, Excel, PowerPoint and OpenDocument parts: tags go, paragraphs become lines.
+pub fn text_of_xml(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len() / 4);
+    let mut rest = xml;
+    while let Some(at) = rest.find('<') {
+        unescape(&rest[..at], &mut out);
+        let Some(end) = rest[at..].find('>') else { return out };
+        let tag = &rest[at + 1..at + end];
+        if matches!(tag, "/w:p" | "/a:p" | "/text:p" | "/text:h" | "/si" | "/is" | "w:br/" | "text:line-break/") {
+            out.push('\n');
+        } else if matches!(tag, "w:tab/" | "text:tab/" | "text:s/") {
+            out.push(' ');
+        }
+        rest = &rest[at + end + 1..];
+    }
+    unescape(rest, &mut out);
+    out
+}
+
+fn unescape(s: &str, out: &mut String) {
+    let mut rest = s;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let known = rest.find(';').filter(|e| *e < 10).and_then(|e| {
+            let c = match &rest[1..e] {
+                "amp" => '&',
+                "lt" => '<',
+                "gt" => '>',
+                "quot" => '"',
+                "apos" => '\'',
+                n => {
+                    let n = n.strip_prefix('#')?;
+                    char::from_u32(match n.strip_prefix('x') {
+                        Some(h) => u32::from_str_radix(h, 16).ok()?,
+                        None => n.parse().ok()?,
+                    })?
+                }
+            };
+            Some((c, e))
+        });
+        let (c, skip) = known.map_or(('&', 1), |(c, e)| (c, e + 1));
+        out.push(c);
+        rest = &rest[skip..];
+    }
+    out.push_str(rest);
+}
+
+/// The first line that contains the words (already folded), cut down to the part around them.
+pub fn line_with(text: &str, folded: &str) -> Option<String> {
+    text.lines().find_map(|l| {
+        let f = fold(l);
+        let at = f[..f.find(folded)?].chars().count();
+        let from = at.saturating_sub(25);
+        let cut: String = l.chars().skip(from).take(120).collect();
+        Some(format!("{}{}", if from > 0 { "\u{2026}" } else { "" }, cut.trim()))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,5 +214,23 @@ mod tests {
         assert_eq!(parse_release(j.as_bytes(), "https://github.com/x/"), Some(("1.2.0".into(), "https://github.com/x/y.zip".into(), h)));
         assert_eq!(parse_release(j.as_bytes(), "https://github.com/z/"), None);
         assert_eq!(parse_release(b"{}", ""), None);
+    }
+
+    #[test]
+    fn names_from_archives() {
+        let v = |s: &str| safe_parts(s).map(|p| p.join("|"));
+        assert_eq!(v("a/b\\c.txt"), Some("a|b|c.txt".into()));
+        assert_eq!(v("/etc/./x"), Some("etc|x".into()));
+        assert_eq!(v("C:/x"), Some("C_|x".into()));
+        assert_eq!(v("a/con.txt/b. "), Some("a|_con.txt|b".into()));
+        assert_eq!((v("a/../../x"), v("..\\x"), v("/")), (None, None, None));
+    }
+
+    #[test]
+    fn text_inside_documents() {
+        let x = "<w:p><w:r><w:t>Fatura &amp; </w:t></w:r><w:r><w:t>\u{130}rsaliye</w:t></w:r></w:p><w:p><w:t>&#x41;&#66;&bogus</w:t></w:p>";
+        assert_eq!(text_of_xml(x), "Fatura & \u{130}rsaliye\nAB&bogus\n");
+        assert_eq!(line_with("bir\n  iki \u{130}rsaliye \nx", &fold("irsaliye")), Some("iki \u{130}rsaliye".into()));
+        assert_eq!(line_with("bir", "iki"), None);
     }
 }

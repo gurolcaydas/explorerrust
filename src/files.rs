@@ -5,7 +5,7 @@ use crate::shellops::*;
 use crate::launch::open;
 use crate::util::*;
 use crate::undo::{self, Step};
-use crate::{drop, rename_ui, settings};
+use crate::{drop, find, rename_ui, settings, zips};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -31,6 +31,8 @@ const SELECT_STEM: u32 = WM_APP + 4;
 pub const OP_DONE: u32 = WM_APP + 5;
 const THUMB: u32 = WM_APP + 6;
 const PREVIEW: u32 = WM_APP + 7;
+/// Carries work back from a background thread.
+const RUN: u32 = WM_APP + 8;
 const PREVIEW_TIMER: usize = 1;
 
 const TABS: i32 = 38;
@@ -40,6 +42,7 @@ const TOP: i32 = TABS + BAR;
 const PANE: i32 = 290;
 const THUMB_SIZE: i32 = 96;
 const MOST_TEXT: u64 = 48 * 1024;
+const MOST_DRAGGED: u64 = 50 << 20;
 const SIDE: i32 = 210;
 const FOOT: i32 = 26;
 const PLACE: i32 = 32;
@@ -65,6 +68,16 @@ struct Found {
     id: u64,
     items: Vec<Entry>,
     done: bool,
+    note: String,
+}
+
+/// What a search below the folder looks for.
+#[derive(Clone, Copy, PartialEq, Default)]
+enum Look {
+    #[default]
+    Names,
+    Contents,
+    Duplicates,
 }
 
 /// A folder with its own history. The one in front lives in `Files` itself.
@@ -129,6 +142,9 @@ struct Files {
     show_hidden: Cell<bool>,
     /// Showing results of a search below this folder instead of the folder itself.
     searching: Cell<bool>,
+    look: Cell<Look>,
+    /// Folder sizes that were added up, and when.
+    sizes: RefCell<HashMap<PathBuf, (u64, Instant)>>,
     busy: Cell<bool>,
     note: RefCell<String>,
     places: RefCell<Vec<Place>>,
@@ -215,7 +231,7 @@ pub fn run(start: Option<PathBuf>) {
                 hwnd: h, list, address, filter, font: Default::default(), small: Default::default(),
                 path: Default::default(), back: Default::default(), forward: Default::default(),
                 items: Default::default(), view: Default::default(), sort: Cell::new((SortKey::Name, false)),
-                show_hidden: Cell::new(false), searching: Cell::new(false), busy: Cell::new(false),
+                show_hidden: Cell::new(false), searching: Cell::new(false), look: Default::default(), sizes: Default::default(), busy: Cell::new(false),
                 note: Default::default(), places: Default::default(), hover: Cell::new(None),
                 newest: Arc::new(AtomicU64::new(0)), select_next: Default::default(), rename_next: Cell::new(false),
                 images: Default::default(), ops: Cell::new(0), closing: Cell::new(false),
@@ -234,6 +250,7 @@ pub fn run(start: Option<PathBuf>) {
         with(set_view);
         with(load_places);
         layout();
+        std::thread::spawn(zips::tidy);
 
         let start = start.or_else(|| known_folder(&FOLDERID_Profile)).unwrap_or_default();
         // Given a file, show its folder with the file selected.
@@ -300,6 +317,18 @@ fn current() -> PathBuf {
 }
 fn at_drives() -> bool {
     with(|f| f.path.borrow().as_os_str().is_empty())
+}
+/// Whether we are looking inside a ZIP file.
+fn in_zip() -> bool {
+    zips::split(&current()).is_some()
+}
+/// Nothing can be changed in the list of drives or inside a ZIP file.
+fn fixed() -> bool {
+    let zip = in_zip();
+    if zip {
+        say("ZIP files open read-only. Copy or extract the files first.");
+    }
+    zip || at_drives()
 }
 fn say(s: impl Into<String>) {
     with(|f| {
@@ -443,7 +472,12 @@ fn reload() {
                     .ok()
                 }
             };
-            let result = if path.as_os_str().is_empty() { Ok(drive_entries()) } else { read_folder(&path, hidden) };
+            let result = if path.as_os_str().is_empty() { Ok(drive_entries()) } else {
+                match zips::split(&path) {
+                    Some((zip, inner)) => zips::list(&zip, &inner),
+                    None => read_folder(&path, hidden),
+                }
+            };
             post(h, LOADED, Loaded { id, path, result });
             let Some(watch) = watch else { return };
             unsafe {
@@ -479,7 +513,7 @@ fn drive_entries() -> Vec<Entry> {
             let mut size = 0;
             unsafe { _ = GetDiskFreeSpaceExW(w(&path).p(), None, Some(&mut size), None) };
             let name = if i.name.is_empty() { path.display().to_string() } else { i.name };
-            Entry { name, path, is_dir: true, hidden: false, size, modified: 0, kind: i.kind }
+            Entry { name, path, is_dir: true, hidden: false, size, modified: 0, kind: i.kind, copy: None }
         })
         .collect()
 }
@@ -498,7 +532,7 @@ fn entry(e: &std::fs::DirEntry, name: String, kinds: &mut HashMap<String, String
     let key = if is_dir { "/".into() } else { extension(&path) };
     let kind = kinds.entry(key).or_insert_with(|| shell_info(&path, is_dir, false).kind).clone();
     Some(Entry {
-        name, is_dir, kind, path,
+        name, is_dir, kind, path, copy: None,
         hidden: m.file_attributes() & FILE_ATTRIBUTE_HIDDEN.0 != 0,
         size: if is_dir { 0 } else { m.len() },
         modified: m.last_write_time(),
@@ -542,6 +576,9 @@ fn loaded(l: Loaded) {
                 Vec::new()
             }
         };
+        for e in items.iter_mut().filter(|e| e.is_dir && e.size == 0) {
+            e.size = f.sizes.borrow().get(&e.path).map_or(0, |s| s.0);
+        }
         let (k, d) = f.sort.get();
         sort_entries(&mut items, k, d);
         *f.items.borrow_mut() = items;
@@ -551,6 +588,51 @@ fn loaded(l: Loaded) {
     if rename {
         rename_selected();
     }
+    add_up_folders();
+}
+
+/// Runs something on the window's own thread.
+fn later(h: isize, job: impl FnOnce() + 'static) {
+    post::<Box<dyn FnOnce()>>(h, RUN, Box::new(job));
+}
+
+/// Fills in the sizes of the folders in the list, one after the other.
+fn add_up_folders() {
+    if !settings::get().folder_sizes || at_drives() || in_zip() {
+        return;
+    }
+    with(|f| {
+        let sizes = f.sizes.borrow();
+        let old = |p: &PathBuf| sizes.get(p).is_none_or(|s| s.1.elapsed() > Duration::from_secs(60));
+        let todo: Vec<PathBuf> = f.items.borrow().iter().filter(|e| e.is_dir && old(&e.path)).map(|e| e.path.clone()).collect();
+        let (newest, id, h) = (f.newest.clone(), f.newest.load(Relaxed), raw(f.hwnd));
+        std::thread::spawn(move || {
+            let go_on = || newest.load(Relaxed) == id;
+            for p in todo {
+                let size = find::folder_size(&p, &go_on);
+                if !go_on() {
+                    return;
+                }
+                later(h, move || size_known(p, size));
+            }
+            later(h, || {
+                if with(|f| f.sort.get().0 == SortKey::Size) && !renaming() {
+                    sort_again();
+                }
+            });
+        });
+    });
+}
+
+fn size_known(p: PathBuf, size: u64) {
+    with(|f| {
+        if let Some(e) = f.items.borrow_mut().iter_mut().find(|e| e.path == p) {
+            e.size = size;
+        }
+        f.sizes.borrow_mut().insert(p, (size, Instant::now()));
+        redraw(f.list);
+        redraw_status(f);
+    });
 }
 
 fn apply_filter() {
@@ -573,11 +655,16 @@ fn apply_filter() {
 }
 
 fn resort(key: SortKey) {
-    let keep = selected_names();
     with(|f| {
         let (k, d) = f.sort.get();
-        let descending = if k == key { !d } else { false };
-        f.sort.set((key, descending));
+        f.sort.set((key, k == key && !d));
+    });
+    sort_again();
+}
+fn sort_again() {
+    let keep = selected_names();
+    with(|f| {
+        let (key, descending) = f.sort.get();
         sort_entries(&mut f.items.borrow_mut(), key, descending);
         redraw(HWND(send(f.list, LVM_GETHEADER, 0, 0) as *mut _));
     });
@@ -587,6 +674,13 @@ fn resort(key: SortKey) {
 
 /// Looks for the filter text in every folder below this one.
 fn search_below() {
+    let look = with(|f| f.look.get());
+    if in_zip() {
+        return say("Searching works in normal folders. Extract the ZIP file first.");
+    }
+    if look != Look::Names {
+        return search_slowly(look);
+    }
     with(|f| {
         let q = fold(window_text(f.filter).trim());
         if q.is_empty() {
@@ -632,13 +726,229 @@ fn search_below() {
                     }
                 }
                 if last.elapsed() > Duration::from_millis(250) && !items.is_empty() {
-                    post(h, FOUND, Found { id, items: std::mem::take(&mut items), done: false });
+                    post(h, FOUND, Found { id, items: std::mem::take(&mut items), done: false, note: String::new() });
                     last = Instant::now();
                 }
             }
-            post(h, FOUND, Found { id, items, done: true });
+            post(h, FOUND, Found { id, items, done: true, note: String::new() });
         });
         redraw(f.hwnd);
+    });
+}
+
+fn search(look: Look) {
+    with(|f| f.look.set(look));
+    search_below();
+}
+
+/// Looks inside files, or for files that are the same.
+fn search_slowly(look: Look) {
+    let text = with(|f| window_text(f.filter)).trim().to_string();
+    if at_drives() || (look == Look::Contents && text.is_empty()) {
+        return say("Open a folder first, then search in it.");
+    }
+    with(|f| {
+        if look == Look::Duplicates {
+            set_text(f.filter, "");
+        }
+        f.items.borrow_mut().clear();
+        f.view.borrow_mut().clear();
+        f.note.borrow_mut().clear();
+        f.searching.set(true);
+        f.busy.set(true);
+        send(f.list, LVM_SETITEMCOUNT, 0, 0);
+        let id = f.newest.fetch_add(1, Relaxed) + 1;
+        let (path, hidden, newest, h) = (f.path.borrow().clone(), f.show_hidden.get(), f.newest.clone(), raw(f.hwnd));
+        std::thread::spawn(move || {
+            let _com = Com::new();
+            let go_on = || newest.load(Relaxed) == id;
+            let send = |items, done, note| post(h, FOUND, Found { id, items, done, note });
+            let shown = |p: &Path| p.strip_prefix(&path).unwrap_or(p).display().to_string();
+            if look == Look::Contents {
+                let hits = std::sync::atomic::AtomicUsize::new(0);
+                find::contents(vec![path.clone()], hidden, &text, &|| go_on() && hits.load(Relaxed) < SEARCH_LIMIT, &|e, line| {
+                    // The line that was found takes the place of the file's type.
+                    if let Some(mut e) = entry(&e, shown(&e.path()), &mut HashMap::from([(extension(&e.path()), String::new())])) {
+                        e.kind = line;
+                        hits.fetch_add(1, Relaxed);
+                        send(vec![e], false, String::new());
+                    }
+                });
+                return send(Vec::new(), true, String::new());
+            }
+            let mut last = Instant::now();
+            let sets = find::duplicates(&path, hidden, &go_on, &mut |note| {
+                if last.elapsed() > Duration::from_millis(250) {
+                    last = Instant::now();
+                    send(Vec::new(), false, note);
+                }
+            });
+            use std::os::windows::fs::MetadataExt;
+            let (mut items, mut waste) = (Vec::new(), 0);
+            for (n, set) in sets.iter().enumerate() {
+                for (i, p) in set.iter().enumerate() {
+                    let Ok(m) = std::fs::metadata(long(p)) else { continue };
+                    waste += if i > 0 { m.len() } else { 0 };
+                    items.push(Entry {
+                        name: shown(p), path: p.clone(), is_dir: false, hidden: false, size: m.len(), modified: m.last_write_time(),
+                        kind: format!("Set {}, {}", n + 1, if i == 0 { "oldest".into() } else { format!("copy {i}") }),
+                        copy: Some((n as u32, i > 0)),
+                    });
+                }
+            }
+            let note = if items.is_empty() {
+                "No two files here are the same".into()
+            } else {
+                format!("{} sets, extra copies take {}. Right-click to select them", sets.len(), human_size(waste))
+            };
+            send(items, true, note);
+        });
+        redraw(f.hwnd);
+    });
+}
+
+/// After deleting some results: drops what is gone, and sets of duplicates with one file left.
+fn trim_results() {
+    with(|f| {
+        let mut items = f.items.borrow_mut();
+        items.retain(|e| undo::exists(&long(&e.path)));
+        let mut left: HashMap<u32, usize> = HashMap::new();
+        for c in items.iter().filter_map(|e| e.copy) {
+            *left.entry(c.0).or_default() += 1;
+        }
+        items.retain(|e| e.copy.is_none_or(|c| left[&c.0] > 1));
+        // The oldest one may be the one that went, so another has to stay.
+        let mut kept = std::collections::HashSet::new();
+        for c in items.iter_mut().filter_map(|e| e.copy.as_mut()) {
+            c.1 = !kept.insert(c.0);
+        }
+        f.note.borrow_mut().clear();
+    });
+    apply_filter();
+    with(|f| set_state(f.list, usize::MAX, LIST_VIEW_ITEM_STATE_FLAGS(0)));
+}
+
+fn select_copies() {
+    let rows: Vec<usize> = with(|f| {
+        let items = f.items.borrow();
+        f.view.borrow().iter().enumerate().filter(|(_, i)| items[**i].copy.is_some_and(|c| c.1)).map(|r| r.0).collect()
+    });
+    let list = hwnd(with(|f| raw(f.list)));
+    set_state(list, usize::MAX, LIST_VIEW_ITEM_STATE_FLAGS(0));
+    for r in rows {
+        set_state(list, r, LVIS_SELECTED);
+    }
+}
+
+// ---- ZIP files ----
+
+/// Work on files in the background, counted so that closing the window waits for it.
+fn work(h: isize, job: impl FnOnce() + Send + 'static) {
+    with(|f| f.ops.set(f.ops.get() + 1));
+    std::thread::spawn(move || {
+        let _com = Com::new();
+        job();
+        unsafe { _ = PostMessageW(Some(hwnd(h)), OP_DONE, WPARAM(0), LPARAM(0)) };
+    });
+}
+fn trouble(h: isize, what: &str, mut v: Vec<String>) {
+    if !v.is_empty() {
+        let more = if v.len() > 8 { format!("\n\u{2026} and {} more", v.len() - 8) } else { String::new() };
+        v.truncate(8);
+        message(Some(hwnd(h)), &format!("{what}\n\n{}{more}", v.join("\n")), MB_ICONWARNING);
+    }
+}
+
+/// Unpacks whole archives, each into a new folder or straight into `to`.
+fn extract_all(archives: Vec<PathBuf>, own_folder: bool) {
+    let h = with(|f| raw(f.hwnd));
+    say("Extracting\u{2026}");
+    work(h, move || {
+        let (mut bad, mut made) = (Vec::new(), Vec::new());
+        for zip in archives {
+            let Some(dir) = zip.parent() else { continue };
+            let stem = zip.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let to = if own_folder { dir.join(unique_name(&stem, |n| undo::exists(&dir.join(n)))) } else { dir.to_path_buf() };
+            match zips::extract(&zip, &[], &to) {
+                Ok(u) => {
+                    bad.extend(u.trouble);
+                    made.extend(if own_folder { vec![to] } else { u.made });
+                }
+                Err(e) => bad.push(format!("{}: {e}", file_name(&zip))),
+            }
+        }
+        extracted(h, made, bad);
+    });
+}
+
+/// Unpacks the chosen files from the archive we are in, next to that archive.
+fn extract_chosen(paths: Vec<PathBuf>) {
+    let Some((zip, _)) = zips::split(&current()) else { return };
+    let picks: Vec<String> = paths.iter().filter_map(|p| Some(zips::split(p)?.1)).collect();
+    let h = with(|f| raw(f.hwnd));
+    say("Extracting\u{2026}");
+    work(h, move || match zips::extract(&zip, &picks, zip.parent().unwrap_or(&zip)) {
+        Ok(u) => extracted(h, u.made, u.trouble),
+        Err(e) => trouble(h, "Nothing was extracted.", vec![e]),
+    });
+}
+fn extracted(h: isize, made: Vec<PathBuf>, bad: Vec<String>) {
+    let names: Vec<String> = made.iter().map(|p| file_name(p)).collect();
+    let note = format!("Extracted {}", if names.len() == 1 { names[0].clone() } else { format!("{} items", names.len()) });
+    undo::remember("Extracted", made.into_iter().map(Step::Created).collect());
+    later(h, move || {
+        if !in_zip() {
+            with(|f| *f.select_next.borrow_mut() = names);
+        }
+        say(note);
+    });
+    trouble(h, "Not everything could be extracted.", bad);
+}
+
+fn compress(paths: Vec<PathBuf>) {
+    let dir = current();
+    let base = if paths.len() == 1 { paths[0].file_stem() } else { dir.file_name() };
+    let base = base.map_or("Files".into(), |n| n.to_string_lossy().into_owned());
+    let base = if paths.len() == 1 && paths[0].is_dir() { file_name(&paths[0]) } else { base };
+    let name = format!("{}.zip", unique_name(&base, |n| undo::exists(&dir.join(format!("{n}.zip")))));
+    let h = with(|f| raw(f.hwnd));
+    say(format!("Making {name}\u{2026}"));
+    work(h, move || {
+        let zip = dir.join(&name);
+        match zips::create(&paths, &zip) {
+            Ok(()) => {
+                undo::remember("Compressed", vec![Step::Created(zip)]);
+                later(h, move || {
+                    with(|f| *f.select_next.borrow_mut() = vec![name]);
+                    say("");
+                });
+            }
+            Err(e) => trouble(h, "The ZIP file could not be made.", vec![e]),
+        }
+    });
+}
+
+/// Unpacks things from the archive we are in to a passing folder, then does something with them.
+fn take_out(paths: Vec<PathBuf>, then: impl FnOnce(Vec<PathBuf>) + Send + 'static) {
+    let Some((zip, _)) = zips::split(&current()) else { return };
+    let picks: Vec<String> = paths.iter().filter_map(|p| Some(zips::split(p)?.1)).collect();
+    if picks.is_empty() {
+        return;
+    }
+    let h = with(|f| raw(f.hwnd));
+    say("Extracting\u{2026}");
+    work(h, move || match zips::extract(&zip, &picks, &zips::passing_folder()) {
+        Ok(u) => {
+            let ok = u.trouble.is_empty();
+            trouble(h, "Not everything could be extracted.", u.trouble);
+            if ok {
+                later(h, move || {
+                    say("");
+                    then(u.made);
+                });
+            }
+        }
+        Err(e) => trouble(h, "The files could not be taken out.", vec![e]),
     });
 }
 
@@ -648,6 +958,9 @@ fn found(r: Found) {
             return false;
         }
         f.items.borrow_mut().extend(r.items);
+        if !r.note.is_empty() || r.done {
+            *f.note.borrow_mut() = r.note;
+        }
         if r.done {
             f.busy.set(false);
             if f.items.borrow().len() >= SEARCH_LIMIT {
@@ -778,12 +1091,18 @@ fn set_view(f: &Files) {
 }
 
 fn settings_changed() {
-    let before = (thumbs_on(), settings::get().preview_pane);
+    let before = (thumbs_on(), settings::get().preview_pane, settings::get().folder_sizes);
     settings::load();
     apply_look(before);
 }
-fn apply_look((thumbs, pane): (bool, bool)) {
+fn apply_look((thumbs, pane, sizes): (bool, bool, bool)) {
     let now = settings::get();
+    if sizes != now.folder_sizes {
+        with(|f| f.sizes.borrow_mut().clear());
+        if !with(|f| f.searching.get()) {
+            reload();
+        }
+    }
     colors();
     if thumbs != now.thumbnails || now.thumbnails {
         with(|f| _ = f.thumb_id.fetch_add(1, Relaxed));
@@ -797,7 +1116,7 @@ fn apply_look((thumbs, pane): (bool, bool)) {
     }
 }
 fn toggle(change: impl FnOnce(&mut settings::Settings)) {
-    let before = (thumbs_on(), settings::get().preview_pane);
+    let before = (thumbs_on(), settings::get().preview_pane, settings::get().folder_sizes);
     settings::change(change);
     apply_look(before);
 }
@@ -926,7 +1245,13 @@ fn load_preview() {
         let (h, newest, size) = (raw(f.hwnd), f.preview_id.clone(), scale(f.hwnd, PANE - 40));
         std::thread::spawn(move || {
             let _com = Com::new();
-            let text = if e.is_dir || in_cloud(&e.path) { None } else { start_of_text(&e.path) };
+            let text = if e.is_dir || in_cloud(&e.path) {
+                None
+            } else if zips::split(&e.path).is_some_and(|z| !z.1.is_empty()) {
+                zips::start_of(&e.path, MOST_TEXT).and_then(|b| text_of(&b))
+            } else {
+                start_of_text(&e.path)
+            };
             if newest.load(Relaxed) != id {
                 return;
             }
@@ -981,6 +1306,9 @@ fn draw_preview(f: &Files, dc: HDC, r: RECT) {
 // ---- Dropped files ----
 
 fn drop_folder(at: POINT) -> Option<PathBuf> {
+    drop_place(at).filter(|p| zips::split(p).is_none())
+}
+fn drop_place(at: POINT) -> Option<PathBuf> {
     with(|f| unsafe {
         let mut p = at;
         _ = ScreenToClient(f.hwnd, &mut p);
@@ -1078,7 +1406,7 @@ fn renaming() -> bool {
     with(|f| send(f.list, LVM_GETEDITCONTROL, 0, 0) != 0)
 }
 fn rename_selected() {
-    if at_drives() {
+    if fixed() {
         return;
     }
     let sel = selected();
@@ -1100,8 +1428,15 @@ fn rename_selected() {
 // ---- Commands ----
 
 fn open_entry(e: &Entry) {
-    if e.is_dir {
+    let packed = zips::split(&e.path).is_some_and(|z| !z.1.is_empty());
+    if e.is_dir || (!packed && zips::is_zip(&e.path)) {
         go(e.path.clone());
+    } else if packed {
+        take_out(vec![e.path.clone()], |v| match v.first() {
+            Some(p) if zips::is_zip(p) => go(p.clone()),
+            Some(p) => open(p, "", p.parent()),
+            None => {}
+        });
     } else {
         open(&e.path, "", e.path.parent());
     }
@@ -1120,7 +1455,7 @@ fn open_address() {
     if !p.is_absolute() {
         p = current().join(p);
     }
-    if p.is_dir() {
+    if p.is_dir() || zips::split(&p).is_some() {
         go(p);
         with(|f| unsafe { _ = SetFocus(Some(f.list)) });
     } else if p.is_file() {
@@ -1148,7 +1483,13 @@ fn copy(cut: bool) {
     if v.is_empty() {
         return;
     }
-    let ok = with(|f| Some(clipboard_set(f.hwnd, &v, cut))) == Some(true);
+    if in_zip() {
+        return take_out(v, |v| to_clipboard(&v, false));
+    }
+    to_clipboard(&v, cut);
+}
+fn to_clipboard(v: &[PathBuf], cut: bool) {
+    let ok = with(|f| Some(clipboard_set(f.hwnd, v, cut))) == Some(true);
     say(if !ok {
         "The clipboard is in use by another program. Try again.".to_string()
     } else {
@@ -1157,7 +1498,7 @@ fn copy(cut: bool) {
 }
 
 fn paste() {
-    if at_drives() {
+    if fixed() {
         return;
     }
     let to = current();
@@ -1180,7 +1521,7 @@ fn paste() {
 }
 
 fn delete(forever: bool) {
-    if at_drives() {
+    if fixed() {
         return;
     }
     let v = selected().into_iter().map(|e| e.path).collect();
@@ -1188,7 +1529,7 @@ fn delete(forever: bool) {
 }
 
 fn new_folder() {
-    if at_drives() || with(|f| f.searching.get()) {
+    if fixed() || with(|f| f.searching.get()) {
         return;
     }
     let dir = current();
@@ -1268,6 +1609,9 @@ fn focus_box(address: bool) {
 
 fn properties() {
     let mut v: Vec<PathBuf> = selected().into_iter().map(|e| e.path).collect();
+    if let Some((zip, _)) = zips::split(&current()) {
+        v = vec![zip]; // Windows knows nothing about what is inside
+    }
     if v.is_empty() && !at_drives() {
         v.push(current());
     }
@@ -1304,7 +1648,10 @@ fn key(k: VIRTUAL_KEY) -> bool {
             switch_tab((i + if shift { n - 1 } else { 1 }) % n);
         }
         VIRTUAL_KEY(0x31..=0x39) if ctrl => switch_tab(k.0 as usize - 0x31),
-        VK_F5 => reload(),
+        VK_F5 => {
+            with(|f| f.sizes.borrow_mut().clear());
+            refresh();
+        }
         VK_F4 => focus_box(true),
         VK_TAB => with(|f| unsafe {
             let ring = [f.address, f.filter, f.list];
@@ -1312,7 +1659,7 @@ fn key(k: VIRTUAL_KEY) -> bool {
             _ = SetFocus(Some(ring[(i + if shift { 2 } else { 1 }) % 3]));
         }),
         VK_RETURN if in_address => open_address(),
-        VK_RETURN if in_filter => search_below(),
+        VK_RETURN if in_filter => search(if shift { Look::Contents } else { Look::Names }),
         VK_DOWN if in_filter => with(|f| unsafe { _ = SetFocus(Some(f.list)) }),
         VK_ESCAPE => {
             let was_searching = with(|f| {
@@ -1341,12 +1688,24 @@ fn key(k: VIRTUAL_KEY) -> bool {
 fn context_menu(at: POINT) {
     let sel = selected();
     let drives = at_drives();
+    let zip = in_zip();
+    let all_zips = !zip && sel.iter().all(|e| !e.is_dir && zips::is_zip(&e.path));
+    let copies = with(|f| f.searching.get() && f.look.get() == Look::Duplicates);
     let mut items: Vec<(usize, &str)> = Vec::new();
     if sel.is_empty() {
-        if !drives {
+        if copies {
+            items.extend([(30, "Select all extra copies"), (0, "")]);
+        }
+        if !drives && !zip {
             items.extend([(20, "New folder\tCtrl+Shift+N"), (21, "Paste\tCtrl+V"), (26, "Undo\tCtrl+Z"), (0, ""), (22, "Open in Terminal")]);
         }
         items.extend([(25, "New tab\tCtrl+T"), (23, "Refresh\tF5"), (24, "Show or hide hidden files\tCtrl+H")]);
+        if !zip {
+            items.push((28, "Show or hide folder sizes"));
+        }
+        if !drives && !zip {
+            items.push((29, "Find duplicate files here"));
+        }
         if !drives {
             items.extend([(0, ""), (9, "Properties\tAlt+Enter")]);
         }
@@ -1358,17 +1717,32 @@ fn context_menu(at: POINT) {
         if with(|f| f.searching.get()) {
             items.push((10, "Show in its folder"));
         }
-        if !drives {
+        if copies {
+            items.push((30, "Select all extra copies"));
+        }
+        if zip {
+            items.extend([(0, ""), (4, "Copy\tCtrl+C"), (31, "Extract next to the ZIP file")]);
+        } else if !drives {
+            if all_zips {
+                items.extend([(0, ""), (32, "Extract to a new folder"), (33, "Extract here")]);
+            }
             items.extend([(0, ""), (3, "Cut\tCtrl+X"), (4, "Copy\tCtrl+C"), (5, "Copy path"), (0, "")]);
             items.push((6, if sel.len() == 1 { "Rename\tF2" } else { "Rename all\u{2026}\tF2" }));
             items.push((7, "Delete\tDel"));
+            items.push((34, "Compress to a ZIP file"));
         }
-        items.extend([(0, ""), (8, "More Windows options\u{2026}"), (9, "Properties\tAlt+Enter")]);
+        if zip {
+            // Windows' own menu can't work with files inside an archive.
+            items.extend([(0, ""), (9, "Properties of the ZIP file\tAlt+Enter")]);
+        } else {
+            items.extend([(0, ""), (8, "More Windows options\u{2026}"), (9, "Properties\tAlt+Enter")]);
+        }
     }
     let h = hwnd(with(|f| raw(f.hwnd)));
     // The list may reload while the menu is open, so act on what was selected when it opened.
     let paths: Vec<PathBuf> = sel.iter().map(|e| e.path.clone()).collect();
-    match popup(h, at, &items) {
+    let choice = popup(h, at, &items);
+    match choice {
         1 if sel.len() == 1 => open_entry(&sel[0]),
         1 => sel.iter().filter(|e| !e.is_dir).take(15).for_each(open_entry),
         2 => open_file_manager(Some(&paths[0])),
@@ -1390,6 +1764,12 @@ fn context_menu(at: POINT) {
         11 => new_tab(paths[0].clone(), true),
         25 => new_tab(current(), true),
         26 => undo_last(),
+        28 => toggle(|s| s.folder_sizes = !s.folder_sizes),
+        29 => search(Look::Duplicates),
+        30 => select_copies(),
+        31 => extract_chosen(paths),
+        32 | 33 => extract_all(paths, choice == 32),
+        34 => compress(paths),
         10 => {
             with(|f| *f.select_next.borrow_mut() = vec![file_name(&paths[0])]);
             go(paths[0].parent().map(Path::to_path_buf).unwrap_or_default());
@@ -1415,22 +1795,27 @@ fn layout() {
         let left = s(132);
         _ = MoveWindow(f.address, left + s(10), s(TABS + 17), (r.right - filter - s(28) - left - s(20)).max(0), s(18), true);
         _ = MoveWindow(f.filter, r.right - filter - s(2), s(TABS + 17), filter - s(20), s(18), true);
-        // In a narrow list the type goes first, then the date, so the names stay readable.
-        let mut rest = client(f.list).right - s(COLUMNS[3].1);
-        let mut widths = [0; 4];
-        widths[3] = s(COLUMNS[3].1);
-        for i in [1, 2] {
-            if rest - s(COLUMNS[i].1) >= s(180) {
-                widths[i] = s(COLUMNS[i].1);
-                rest -= widths[i];
-            }
-        }
-        widths[0] = rest.max(s(120));
-        for (i, cx) in widths.iter().enumerate() {
-            send(f.list, LVM_SETCOLUMNWIDTH, i, *cx as isize);
-        }
+        columns(f);
         redraw(f.hwnd);
     });
+}
+
+fn columns(f: &Files) {
+    let s = |v| scale(f.hwnd, v);
+    // In a narrow list the type goes first, then the date, so the names stay readable.
+    let mut rest = client(f.list).right - s(COLUMNS[3].1);
+    let mut widths = [0; 4];
+    widths[3] = s(COLUMNS[3].1);
+    for i in [1, 2] {
+        if rest - s(COLUMNS[i].1) >= s(180) {
+            widths[i] = s(COLUMNS[i].1);
+            rest -= widths[i];
+        }
+    }
+    widths[0] = rest.max(s(120));
+    for (i, cx) in widths.iter().enumerate() {
+        send(f.list, LVM_SETCOLUMNWIDTH, i, *cx as isize);
+    }
 }
 
 fn spots(f: &Files) -> Vec<(Spot, RECT)> {
@@ -1563,7 +1948,7 @@ fn draw(f: &Files, dc: HDC, r: RECT) {
             let Some(e) = usize::try_from(i).ok().and_then(|i| items.get(*view.get(i)?)) else { break };
             count += 1;
             bytes += e.size;
-            folders |= e.is_dir;
+            folders |= e.is_dir && e.size == 0;
         }
         status += &format!("   \u{00b7}   {count} selected");
         if !folders {
@@ -1608,7 +1993,8 @@ fn image(f: &Files, e: &Entry) -> i32 {
     }
     let drive = e.is_dir && e.path.parent().is_none();
     let ext = extension(&e.path);
-    let own = drive || (!e.is_dir && matches!(ext.as_str(), "exe" | "lnk" | "ico" | "url" | "msi" | "scr"));
+    let packed = zips::split(&e.path).is_some_and(|z| !z.1.is_empty());
+    let own = drive || !packed && (!e.is_dir && matches!(ext.as_str(), "exe" | "lnk" | "ico" | "url" | "msi" | "scr"));
     let key = if own { e.path.display().to_string() } else if e.is_dir { "/".into() } else { ext };
     if let Some(i) = f.images.borrow().get(&key) {
         return *i;
@@ -1661,13 +2047,18 @@ fn notify(lp: LPARAM) -> LRESULT {
             }
             LVN_ITEMACTIVATE => {
                 let i = (*(lp.0 as *const NMITEMACTIVATE)).iItem;
-                let e = with(|f| f.view.borrow().get(i as usize).and_then(|&i| f.items.borrow().get(i).cloned()));
-                if let Some(e) = e.or_else(|| selected().into_iter().next()) {
+                let mut sel = selected();
+                let e = if sel.len() == 1 {
+                    sel.pop()
+                } else {
+                    with(|f| f.view.borrow().get(i as usize).and_then(|&i| f.items.borrow().get(i).cloned()))
+                };
+                if let Some(e) = e {
                     open_entry(&e);
                 }
             }
             LVN_BEGINLABELEDITW => {
-                if at_drives() {
+                if at_drives() || in_zip() {
                     return LRESULT(1);
                 }
                 with(|f| _ = PostMessageW(Some(f.hwnd), SELECT_STEM, WPARAM(0), LPARAM(0)));
@@ -1699,7 +2090,20 @@ fn notify(lp: LPARAM) -> LRESULT {
                 return LRESULT(hit.unwrap_or(-1));
             }
             LVN_BEGINDRAG if !at_drives() => {
-                let v: Vec<PathBuf> = selected().into_iter().map(|e| e.path).collect();
+                let sel = selected();
+                let small = sel.iter().all(|e| !e.is_dir) && sel.iter().map(|e| e.size).sum::<u64>() < MOST_DRAGGED;
+                let mut v: Vec<PathBuf> = sel.into_iter().map(|e| e.path).collect();
+                if let Some((zip, _)) = zips::split(&current()) {
+                    // The drag has to start at once, so only what unpacks at once can be dragged.
+                    let picks: Vec<String> = v.iter().filter_map(|p| Some(zips::split(p)?.1)).collect();
+                    match small.then(|| zips::extract(&zip, &picks, &zips::passing_folder())) {
+                        Some(Ok(u)) if u.trouble.is_empty() => v = u.made,
+                        _ => {
+                            say("These can't be dragged out. Use Ctrl+C or Extract instead.");
+                            return LRESULT(0);
+                        }
+                    }
+                }
                 drag_out(hwnd(with(|f| raw(f.hwnd))), &v);
             }
             NM_CUSTOMDRAW => {
@@ -1718,7 +2122,12 @@ fn notify(lp: LPARAM) -> LRESULT {
                         let e = f.view.borrow().get(d.nmcd.dwItemSpec).and_then(|&i| items.get(i));
                         e.is_some_and(|e| Some(&e.path) == to.as_ref())
                     });
-                    d.clrTextBk = if target { chosen() } else { bg() };
+                    // Every other set of duplicates gets its own shade.
+                    let shaded = with(|f| {
+                        let items = f.items.borrow();
+                        f.view.borrow().get(d.nmcd.dwItemSpec).and_then(|&i| items.get(i)?.copy).is_some_and(|c| c.0 % 2 == 0)
+                    });
+                    d.clrTextBk = if target { chosen() } else if shaded { panel() } else { bg() };
                 }
             }
             _ => {}
@@ -1738,6 +2147,12 @@ extern "system" fn list_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _: usize, 
                 new_tab(e.path, false);
             }
             return LRESULT(0);
+        }
+        if m == WM_SIZE {
+            // Also when the scroll bar comes or goes.
+            let r = DefSubclassProc(h, m, wp, lp);
+            with(columns);
+            return r;
         }
         if m == WM_NOTIFY {
             let d = &*(lp.0 as *const NMCUSTOMDRAW);
@@ -1812,6 +2227,12 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 } else {
                     apply_filter();
                 }
+                let typed = with(|f| send(f.filter, WM_GETTEXTLENGTH, 0, 0) > 0);
+                if typed && !in_zip() {
+                    say("Enter searches names in subfolders, Shift+Enter searches inside files");
+                } else if with(|f| f.note.borrow().starts_with("Enter ")) {
+                    say("");
+                }
             }
             WM_NOTIFY => return notify(lp),
             WM_MOUSEMOVE => {
@@ -1884,6 +2305,7 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 }
             }
             LOADED => loaded(*Box::from_raw(lp.0 as *mut Loaded)),
+            RUN => (*Box::from_raw(lp.0 as *mut Box<dyn FnOnce()>))(),
             FOUND => found(*Box::from_raw(lp.0 as *mut Found)),
             CHANGED => {
                 let ours = with(|f| wp.0 == 0 || wp.0 as u64 == f.newest.load(Relaxed));
@@ -1908,7 +2330,12 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     _ = DestroyWindow(h);
                     return LRESULT(0);
                 }
-                refresh();
+                // Looking at every file again after each deletion would take ages.
+                if with(|f| f.searching.get() && f.look.get() != Look::Names) {
+                    trim_results();
+                } else {
+                    refresh();
+                }
                 if wp.0 != 0 {
                     say(format!("Windows could not finish that (error {}).", wp.0));
                 }

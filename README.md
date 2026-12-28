@@ -36,8 +36,23 @@ If the screen is ever empty: `Ctrl+Shift+Esc`, then File, Run new task, `explore
 - Search: `Enter` opens, `Ctrl+Enter` shows the file in its folder, `Esc` closes. Sums work too: `12,5*4+10%`
 - Taskbar: click switches or minimizes, middle-click closes, right-click shows a menu
 - Files: `Ctrl+T` new tab, `Ctrl+W` close tab, `Ctrl+Tab` next tab (middle-click a folder for a new tab), `Alt+P` preview,
-  `Backspace` back, `Alt+Up` up, `Ctrl+L` address, `Ctrl+F` filter (then `Enter` searches subfolders),
+  `Backspace` back, `Alt+Up` up, `Ctrl+L` address, `Ctrl+F` filter (then `Enter` searches names in subfolders, `Shift+Enter` searches inside files),
   `F2` rename (several files at once too), `Ctrl+Z` undo, `Del` recycle, `Shift+Del` delete for good, `Ctrl+Shift+N` new folder, `Ctrl+H` hidden files
+
+## ZIP files
+
+ZIP files open like folders, read-only. Copy files out with `Ctrl+C`, drag them (up to 50 MB), or right-click and extract.
+Right-click normal files to compress them. Existing files are never replaced; new ones get a number. Archives with a
+password can't be opened. Files taken out of a downloaded archive keep Windows' "came from the internet" mark.
+
+## Finding things
+
+- **Inside files**: text files up to 20 MB, Word, Excel, PowerPoint and OpenDocument files. Not PDF.
+- **Duplicates**: right-click an empty spot, **Find duplicate files here**. Files are compared by their whole content. Select
+  all extra copies from the same menu and delete them yourself; the oldest of each set stays unselected.
+- **Folder sizes**: switch them on from the same menu or in the settings.
+
+Files that are only in the cloud are left out of the first two, and hidden files are too unless they are shown.
 
 ## Undo
 
