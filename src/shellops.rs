@@ -3,6 +3,7 @@
 
 use crate::files::OP_DONE;
 use crate::launch::open;
+use crate::undo::{self, Step};
 use crate::util::*;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -41,7 +42,10 @@ pub fn run_op(window: isize, op: Op, from: Vec<PathBuf>, to: Option<PathBuf>) {
 pub fn run_op_now(window: isize, op: Op, from: Vec<PathBuf>, to: Option<PathBuf>) {
     let done = |code: i32| unsafe { _ = PostMessageW(Some(hwnd(window)), OP_DONE, WPARAM(code as usize), LPARAM(0)) };
     if crate::longops::needed(&from, to.as_deref()) {
-        if let Err(e) = crate::longops::run(hwnd(window), op, &from, to.as_deref()) {
+        let mut steps = Vec::new();
+        let r = crate::longops::run(hwnd(window), op, &from, to.as_deref(), &mut steps);
+        undo::remember(verb(op), steps);
+        if let Err(e) = r {
             message(Some(hwnd(window)), &e, MB_ICONWARNING);
         }
         return done(0);
@@ -53,7 +57,16 @@ pub fn run_op_now(window: isize, op: Op, from: Vec<PathBuf>, to: Option<PathBuf>
         (Op::Duplicate, Some(dir)) => copy_names(&from, dir),
         _ => to.into_iter().collect(),
     };
-    let (from, to) = (list(&from), list(&to));
+    // Where everything should end up, leaving out names that are taken: what Windows does with
+    // those depends on the answer the person gives, so they can't be taken back safely.
+    let started = undo::now();
+    let expected: Vec<(PathBuf, PathBuf)> = match op {
+        Op::Duplicate => from.iter().cloned().zip(to.iter().cloned()).collect(),
+        _ => from.iter().flat_map(|p| to.first().map(|t| (p.clone(), t.join(p.file_name().unwrap_or_default())))).collect(),
+    };
+    let expected: Vec<_> = expected.into_iter().filter(|(_, t)| !undo::exists(t)).collect();
+    let sources = from;
+    let (from, to) = (list(&sources), list(&to));
     let (func, flags) = match op {
         Op::Copy => (FO_COPY, FOF_NOCONFIRMMKDIR),
         Op::Duplicate => (FO_COPY, FOF_NOCONFIRMMKDIR | FOF_MULTIDESTFILES),
@@ -71,9 +84,27 @@ pub fn run_op_now(window: isize, op: Op, from: Vec<PathBuf>, to: Option<PathBuf>
         ..Default::default()
     };
     let r = unsafe { SHFileOperationW(&mut f) };
+    let steps = match op {
+        Op::DeleteForever => Vec::new(),
+        Op::Recycle => {
+            let gone: Vec<PathBuf> = sources.into_iter().filter(|p| !undo::exists(p)).collect();
+            undo::find_in_bin(&gone, started)
+        }
+        Op::Move => expected.into_iter().filter(|(f, t)| undo::exists(t) && !undo::exists(f)).map(|(f, t)| Step::Moved(f, t)).collect(),
+        _ => expected.into_iter().filter(|(_, t)| undo::exists(t)).map(|(_, t)| Step::Created(t)).collect(),
+    };
+    undo::remember(verb(op), steps);
     // 1223 and 0x75 both mean the person pressed Cancel.
     let code = if f.fAnyOperationsAborted.as_bool() || r == 1223 || r == 0x75 { 0 } else { r };
     done(code);
+}
+
+fn verb(op: Op) -> &'static str {
+    match op {
+        Op::Copy | Op::Duplicate => "Copied",
+        Op::Move => "Moved",
+        _ => "Deleted",
+    }
 }
 
 /// "photo.jpg" becomes "photo - Copy.jpg", then "photo - Copy (2).jpg".

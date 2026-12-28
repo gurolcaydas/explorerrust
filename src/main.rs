@@ -2,6 +2,8 @@
 
 #[cfg_attr(not(windows), allow(dead_code))]
 mod core;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod logic;
 
 #[cfg(windows)]
 mod bar;
@@ -34,6 +36,14 @@ mod status;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]
+mod rename_ui;
+#[cfg(windows)]
+mod undo;
+#[cfg(windows)]
+mod update;
+#[cfg(windows)]
+mod watch;
+#[cfg(windows)]
 mod util;
 
 #[cfg(not(windows))]
@@ -51,6 +61,10 @@ fn main() {
     match args.first().and_then(|a| a.to_str()) {
         Some("--files") => files::run(args.get(1).map(Into::into)),
         Some("--bottom") => bar::run(true),
+        Some("--watch") => {
+            let pid = args.get(1).and_then(|a| a.to_str()?.parse().ok());
+            watch::run(pid.unwrap_or(0), args.get(2).is_some_and(|a| a == "--bottom"))
+        }
         None => bar::run(false),
         Some(_) => {
             util::message(

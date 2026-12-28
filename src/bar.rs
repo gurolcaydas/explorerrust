@@ -7,7 +7,7 @@ use crate::launcher::{self, Action};
 use crate::popup::*;
 use crate::status::{self, Status};
 use crate::util::*;
-use crate::{keys, settings, tray};
+use crate::{keys, settings, tray, update, watch};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 use windows::core::{w, BOOL, PCWSTR};
@@ -36,6 +36,8 @@ pub const STEP_ASIDE: u32 = WM_APP + 3;
 const STATUS: u32 = WM_APP + 4;
 const PREVIEW_CLICKED: u32 = WM_APP + 5;
 const PIN_ICON: u32 = WM_APP + 6;
+const UPDATE_FOUND: u32 = WM_APP + 7;
+const UPDATE_GO: u32 = WM_APP + 8;
 /// Set on PIN_ICON when it carries an icon instead of a bitmap.
 const PLAIN_ICON: usize = 1 << 31;
 const TICK: usize = 1;
@@ -200,6 +202,11 @@ pub fn run(bottom: bool) {
         status::watch(control, STATUS);
         keys::enable(settings::get().win_key);
         keys::start(control, TOGGLE);
+        update::watch(control, UPDATE_FOUND);
+        watch::start(bottom);
+        if watch::restarted() {
+            toast("ExplorerRust was restarted", "It had stopped unexpectedly. The reason is in crash.log.", None);
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -864,6 +871,11 @@ fn toggle_launcher(on: Option<HWND>) {
     }
 }
 
+pub fn check_for_updates() {
+    let control = with(|s| Some(s.control)).unwrap_or_default();
+    update::ask_now(control, UPDATE_FOUND);
+}
+
 pub fn open_clipboard() {
     launcher::hide();
     toggle_launcher(None);
@@ -1129,6 +1141,15 @@ extern "system" fn control_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     }
                 });
                 redraw_all();
+            }
+            UPDATE_FOUND => {
+                if let Some(v) = update::found() {
+                    toast(&format!("ExplorerRust {v} is available"), "Click here to install it now.", Some((h, UPDATE_GO, 0, 0)));
+                }
+            }
+            UPDATE_GO => {
+                toast("Installing the update", "The taskbar will restart in a moment.", None);
+                update::install_in_background(with(|s| s.force_bottom));
             }
             STEP_ASIDE => {
                 step_aside();

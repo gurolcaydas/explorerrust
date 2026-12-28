@@ -3,6 +3,7 @@
 use crate::core::{name_problem, natural_cmp, unique_name};
 use crate::launch::open;
 use crate::shellops::*;
+use crate::undo::{self, Step};
 use crate::util::*;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
@@ -433,8 +434,12 @@ fn end_rename(save: bool) {
     }
     if let Some(p) = name_problem(&new) {
         message(None, p, MB_TOPMOST);
-    } else if let Err(e) = unsafe { MoveFileW(w(&path).p(), w(path.with_file_name(&new)).p()) } {
-        message(None, &format!("Can't rename: {}", e.message()), MB_TOPMOST);
+    } else {
+        let to = path.with_file_name(&new);
+        match unsafe { MoveFileW(w(&path).p(), w(&to).p()) } {
+            std::result::Result::Ok(()) => undo::remember("Renamed", vec![Step::Moved(path, to)]),
+            Err(e) => _ = message(None, &format!("Can't rename: {}", e.message()), MB_TOPMOST),
+        }
     }
 }
 
@@ -457,7 +462,7 @@ fn context_menu(at: POINT) {
     if bin && files.is_empty() {
         items.push((1, "Empty Recycle Bin\u{2026}"));
     } else if files.is_empty() {
-        items.extend([(2, "New folder"), (3, "Paste\tCtrl+V"), (4, "Refresh\tF5"), (0, ""), (5, "Open in Terminal"), (6, "ExplorerRust settings"), (0, ""), (7, "Start Windows Explorer")]);
+        items.extend([(2, "New folder"), (3, "Paste\tCtrl+V"), (8, "Undo\tCtrl+Z"), (4, "Refresh\tF5"), (0, ""), (5, "Open in Terminal"), (6, "ExplorerRust settings"), (0, ""), (7, "Start Windows Explorer")]);
     } else {
         items.extend([(10, "Open\tEnter"), (0, ""), (11, "Cut\tCtrl+X"), (12, "Copy\tCtrl+C"), (0, "")]);
         if files.len() == 1 {
@@ -468,7 +473,13 @@ fn context_menu(at: POINT) {
     let folder = folders().into_iter().next().unwrap_or_default();
     match popup(h, at, &items) {
         1 => empty_bin(),
-        2 => _ = std::fs::create_dir(folder.join(unique_name("New folder", |n| folder.join(n).exists()))),
+        2 => {
+            let new = folder.join(unique_name("New folder", |n| folder.join(n).exists()));
+            if std::fs::create_dir(&new).is_ok() {
+                undo::remember("Created", vec![Step::Created(new)]);
+            }
+        }
+        8 => _ = undo::undo(h),
         3 => paste(),
         4 => load(),
         5 => open_terminal(&folder),
@@ -566,6 +577,7 @@ fn key(k: VIRTUAL_KEY) {
             }
         }
         VK_V if ctrl => paste(),
+        VK_Z if ctrl => _ = undo::undo(h),
         VK_A if ctrl => with(|d| {
             d.items.borrow_mut().iter_mut().for_each(|i| i.selected = !i.bin);
             redraw(h);

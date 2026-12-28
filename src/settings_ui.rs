@@ -3,6 +3,7 @@
 use crate::core::Settings;
 use crate::settings;
 use crate::util::*;
+use crate::watch;
 use std::cell::{Cell, OnceCell};
 use windows::core::w;
 use windows::Win32::Foundation::*;
@@ -13,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 type Switch = (&'static str, &'static str, fn(&mut Settings) -> &mut bool);
 
-const SWITCHES: [Switch; 10] = [
+const SWITCHES: [Switch; 11] = [
     ("Taskbar at the bottom", "Otherwise it sits at the top", |s| &mut s.bottom),
     ("Taskbar on every monitor", "Otherwise only on the main one", |s| &mut s.all_monitors),
     ("Each taskbar shows its own windows", "Only matters with several monitors", |s| &mut s.own_windows),
@@ -24,10 +25,14 @@ const SWITCHES: [Switch; 10] = [
     ("Desktop icons", "On that desktop", |s| &mut s.desktop_icons),
     ("Thumbnails in the file manager", "Large pictures instead of a list", |s| &mut s.thumbnails),
     ("Preview pane in the file manager", "Alt+P switches it too", |s| &mut s.preview_pane),
+    ("Look for new versions", "Once a day, on GitHub. You choose when to install", |s| &mut s.updates),
 ];
 const ACCENTS: [u32; 7] = [0xE2703E, 0xD9A521, 0x3FA66B, 0x2B9FA8, 0x3B82F6, 0x8B5CF6, 0xD9487D];
 
-const WIDTH: i32 = 500;
+const WIDTH: i32 = 900;
+const COLUMN: i32 = 440;
+/// The switches, plus the one for starting with Windows.
+const LINES: usize = SWITCHES.len() + 1;
 const TOP: i32 = 112;
 const ROW: i32 = 46;
 
@@ -37,6 +42,7 @@ enum Item {
     Accent(usize),
     Custom,
     Switch(usize),
+    Startup,
 }
 
 struct Ui {
@@ -73,7 +79,7 @@ pub fn show() {
                 return;
             };
             open = h;
-            let mut r = rect(0, 0, scale(h, WIDTH), scale(h, TOP + ROW * SWITCHES.len() as i32 + 12));
+            let mut r = rect(0, 0, scale(h, WIDTH), scale(h, TOP + ROW * LINES.div_ceil(2) as i32 + 12));
             _ = AdjustWindowRectEx(&mut r, style, false, WINDOW_EX_STYLE(0));
             let (cx, cy) = (r.right - r.left, r.bottom - r.top);
             let (x, y) = ((a.left + a.right - cx) / 2, ((a.top + a.bottom - cy) / 2).max(a.top));
@@ -110,8 +116,10 @@ fn items(h: HWND) -> Vec<(Item, RECT)> {
         v.push((Item::Accent(i), rect(s(150 + 36 * i as i32), s(62), s(30), s(30))));
     }
     v.push((Item::Custom, rect(s(150 + 36 * ACCENTS.len() as i32), s(62), s(74), s(30))));
-    for i in 0..SWITCHES.len() {
-        v.push((Item::Switch(i), rect(s(10), s(TOP + ROW * i as i32), s(WIDTH - 20), s(ROW - 2))));
+    let half = LINES.div_ceil(2);
+    for i in 0..LINES {
+        let r = rect(s(10 + COLUMN * (i / half) as i32), s(TOP + ROW * (i % half) as i32), s(COLUMN), s(ROW - 2));
+        v.push((if i < SWITCHES.len() { Item::Switch(i) } else { Item::Startup }, r));
     }
     v
 }
@@ -149,11 +157,13 @@ fn draw(u: &Ui, dc: HDC, r: RECT) {
                 round(dc, &r, s(8), if own { accent() } else { panel() });
                 text(dc, font, "Other\u{2026}", r, if own { rgb(255, 255, 255) } else { ink() }, DT_CENTER);
             }
-            Item::Switch(i) => {
-                let (title, sub, field_of) = SWITCHES[i];
-                let on = *field_of(&mut now);
-                text(dc, font, title, rect(r.left + s(12), r.top + s(3), s(400), s(20)), ink(), DT_LEFT);
-                text(dc, small, sub, rect(r.left + s(12), r.top + s(22), s(400), s(18)), muted(), DT_LEFT);
+            Item::Switch(_) | Item::Startup => {
+                let (title, sub, on) = match item {
+                    Item::Switch(i) => (SWITCHES[i].0, SWITCHES[i].1, *SWITCHES[i].2(&mut now)),
+                    _ => ("Start with Windows", "Beside Windows Explorer, for you only", watch::starts_with_windows()),
+                };
+                text(dc, font, title, rect(r.left + s(12), r.top + s(3), s(350), s(20)), ink(), DT_LEFT);
+                text(dc, small, sub, rect(r.left + s(12), r.top + s(22), s(350), s(18)), muted(), DT_LEFT);
                 let (cx, cy) = (s(38), s(20));
                 let t = rect(r.right - s(12) - cx, (r.top + r.bottom - cy) / 2, cx, cy);
                 round(dc, &t, cy, if on { accent() } else { line() });
@@ -173,6 +183,7 @@ fn use_item(item: Item) {
             let v = SWITCHES[i].2(s);
             *v = !*v;
         }),
+        Item::Startup => watch::start_with_windows(!watch::starts_with_windows()),
         Item::Custom => {
             let mut h = HWND::default();
             with(|u| h = u.hwnd.get());

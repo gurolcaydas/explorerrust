@@ -37,7 +37,19 @@ If the screen is ever empty: `Ctrl+Shift+Esc`, then File, Run new task, `explore
 - Taskbar: click switches or minimizes, middle-click closes, right-click shows a menu
 - Files: `Ctrl+T` new tab, `Ctrl+W` close tab, `Ctrl+Tab` next tab (middle-click a folder for a new tab), `Alt+P` preview,
   `Backspace` back, `Alt+Up` up, `Ctrl+L` address, `Ctrl+F` filter (then `Enter` searches subfolders),
-  `F2` rename, `Del` recycle, `Shift+Del` delete for good, `Ctrl+Shift+N` new folder, `Ctrl+H` hidden files
+  `F2` rename (several files at once too), `Ctrl+Z` undo, `Del` recycle, `Shift+Del` delete for good, `Ctrl+Shift+N` new folder, `Ctrl+H` hidden files
+
+## Undo
+
+`Ctrl+Z` in the file manager or on the desktop takes back moves, copies, renames, new folders and items sent to the
+Recycle Bin, up to 50 steps, until that window's program closes. Undoing a copy puts it in the Recycle Bin. Nothing is ever
+overwritten, so copies and moves that replaced a file, and `Shift+Del`, can't be undone.
+
+## Starting, crashing and updating
+
+**Start with Windows** in the settings is off until you turn it on. It adds an ordinary startup entry for you and leaves
+Windows' own shell alone. After a crash the taskbar starts again by itself; after four crashes in five minutes it stops trying
+and brings Explorer back. Once a day it asks GitHub whether there is a newer release, and installs it only when you click.
 
 ## Moving files
 

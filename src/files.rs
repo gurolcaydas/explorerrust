@@ -4,7 +4,8 @@ use crate::core::*;
 use crate::shellops::*;
 use crate::launch::open;
 use crate::util::*;
-use crate::{drop, settings};
+use crate::undo::{self, Step};
+use crate::{drop, rename_ui, settings};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -251,6 +252,9 @@ pub fn run(start: Option<PathBuf>) {
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            if rename_ui::handles(&msg) {
+                continue;
+            }
             let handled = match msg.message {
                 WM_KEYDOWN | WM_SYSKEYDOWN => key(VIRTUAL_KEY(msg.wParam.0 as u16)),
                 WM_XBUTTONDOWN => {
@@ -1074,6 +1078,17 @@ fn renaming() -> bool {
     with(|f| send(f.list, LVM_GETEDITCONTROL, 0, 0) != 0)
 }
 fn rename_selected() {
+    if at_drives() {
+        return;
+    }
+    let sel = selected();
+    if sel.len() > 1 {
+        let h = hwnd(with(|f| raw(f.hwnd)));
+        return rename_ui::show(h, sel.into_iter().map(|e| (e.path, e.is_dir)).collect(), |names| {
+            with(|f| *f.select_next.borrow_mut() = names);
+            refresh();
+        });
+    }
     let list = with(|f| raw(f.list));
     let i = send(hwnd(list), LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
     if i >= 0 && !at_drives() {
@@ -1180,6 +1195,7 @@ fn new_folder() {
     let name = unique_name("New folder", |n| dir.join(n).exists());
     match std::fs::create_dir(dir.join(&name)) {
         Ok(()) => {
+            undo::remember("Created", vec![Step::Created(dir.join(&name))]);
             with(|f| {
                 *f.select_next.borrow_mut() = vec![name];
                 f.rename_next.set(true);
@@ -1204,9 +1220,32 @@ fn finish_rename(row: usize, new: String) {
     let to = e.path.with_file_name(&new);
     // MoveFile, unlike Rust's rename, never replaces an existing file.
     match unsafe { MoveFileW(w(long(&e.path)).p(), w(long(&to)).p()) } {
-        Ok(()) => with(|f| *f.select_next.borrow_mut() = vec![new]),
+        Ok(()) => {
+            undo::remember("Renamed", vec![Step::Moved(e.path, to)]);
+            with(|f| *f.select_next.borrow_mut() = vec![new])
+        }
         Err(x) if x.code() == ERROR_ALREADY_EXISTS.to_hresult() => say(format!("\u{201c}{new}\u{201d} already exists here.")),
         Err(x) => say(format!("Can't rename: {}", x.message())),
+    }
+}
+
+fn undo_last() {
+    let h = hwnd(with(|f| raw(f.hwnd)));
+    match undo::undo(h) {
+        Some(what) => {
+            with(|f| f.ops.set(f.ops.get() + 1));
+            say(format!("Undoing: {what}"));
+        }
+        None => say("Nothing to undo"),
+    }
+}
+
+/// Reads the folder, or runs the search, again.
+fn refresh() {
+    if with(|f| f.searching.get()) {
+        search_below();
+    } else {
+        reload();
     }
 }
 
@@ -1292,6 +1331,7 @@ fn key(k: VIRTUAL_KEY) -> bool {
         VK_C if ctrl && in_list => copy(false),
         VK_X if ctrl && in_list => copy(true),
         VK_V if ctrl && in_list => paste(),
+        VK_Z if ctrl && in_list => undo_last(),
         VK_A if ctrl && in_list => with(|f| set_state(f.list, usize::MAX, LVIS_SELECTED)),
         _ => return false,
     }
@@ -1304,7 +1344,7 @@ fn context_menu(at: POINT) {
     let mut items: Vec<(usize, &str)> = Vec::new();
     if sel.is_empty() {
         if !drives {
-            items.extend([(20, "New folder\tCtrl+Shift+N"), (21, "Paste\tCtrl+V"), (0, ""), (22, "Open in Terminal")]);
+            items.extend([(20, "New folder\tCtrl+Shift+N"), (21, "Paste\tCtrl+V"), (26, "Undo\tCtrl+Z"), (0, ""), (22, "Open in Terminal")]);
         }
         items.extend([(25, "New tab\tCtrl+T"), (23, "Refresh\tF5"), (24, "Show or hide hidden files\tCtrl+H")]);
         if !drives {
@@ -1320,9 +1360,7 @@ fn context_menu(at: POINT) {
         }
         if !drives {
             items.extend([(0, ""), (3, "Cut\tCtrl+X"), (4, "Copy\tCtrl+C"), (5, "Copy path"), (0, "")]);
-            if sel.len() == 1 {
-                items.push((6, "Rename\tF2"));
-            }
+            items.push((6, if sel.len() == 1 { "Rename\tF2" } else { "Rename all\u{2026}\tF2" }));
             items.push((7, "Delete\tDel"));
         }
         items.extend([(0, ""), (8, "More Windows options\u{2026}"), (9, "Properties\tAlt+Enter")]);
@@ -1351,6 +1389,7 @@ fn context_menu(at: POINT) {
         9 => properties(),
         11 => new_tab(paths[0].clone(), true),
         25 => new_tab(current(), true),
+        26 => undo_last(),
         10 => {
             with(|f| *f.select_next.borrow_mut() = vec![file_name(&paths[0])]);
             go(paths[0].parent().map(Path::to_path_buf).unwrap_or_default());
@@ -1869,11 +1908,7 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     _ = DestroyWindow(h);
                     return LRESULT(0);
                 }
-                if with(|f| f.searching.get()) {
-                    search_below();
-                } else {
-                    reload();
-                }
+                refresh();
                 if wp.0 != 0 {
                     say(format!("Windows could not finish that (error {}).", wp.0));
                 }

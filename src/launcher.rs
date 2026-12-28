@@ -41,6 +41,7 @@ pub enum Action {
     Files,
     Clipboard,
     Options,
+    Updates,
     Settings,
     TaskManager,
     Explorer,
@@ -51,10 +52,11 @@ pub enum Action {
     Quit,
 }
 
-pub const ACTIONS: [(Action, &str); 11] = [
+pub const ACTIONS: [(Action, &str); 12] = [
     (Action::Files, "File manager"),
     (Action::Clipboard, "Clipboard history"),
     (Action::Options, "ExplorerRust settings"),
+    (Action::Updates, "Check for updates"),
     (Action::Settings, "Windows settings"),
     (Action::TaskManager, "Task Manager"),
     (Action::Explorer, "Start Windows Explorer"),
@@ -533,6 +535,7 @@ pub fn run_action(a: Action) {
         Action::Files => open_file_manager(None),
         Action::Clipboard => bar::open_clipboard(),
         Action::Options => settings_ui::show(),
+        Action::Updates => bar::check_for_updates(),
         Action::Settings => open("ms-settings:", "", None),
         Action::TaskManager => open(system_tool("Taskmgr.exe"), "", None),
         Action::Explorer => start_explorer(),

@@ -2,6 +2,7 @@
 //! Nothing here ever replaces an existing file.
 
 use crate::shellops::{copy_names, Op};
+use crate::undo::Step;
 use crate::util::*;
 use std::fs;
 use std::io;
@@ -70,7 +71,7 @@ fn remove(p: &Path) -> io::Result<()> {
     }
 }
 
-fn move_one(from: &Path, to: &Path) -> Result<(), String> {
+pub fn move_one(from: &Path, to: &Path) -> Result<(), String> {
     match unsafe { MoveFileExW(w(long(from)).p(), w(long(to)).p(), MOVE_FILE_FLAGS(0)) } {
         Ok(()) => Ok(()),
         Err(e) if e.code() == ERROR_NOT_SAME_DEVICE.to_hresult() => {
@@ -85,7 +86,7 @@ fn move_one(from: &Path, to: &Path) -> Result<(), String> {
 }
 
 /// Does the whole job. The error is a sentence for the person.
-pub fn run(window: HWND, op: Op, from: &[PathBuf], to: Option<&Path>) -> Result<(), String> {
+pub fn run(window: HWND, op: Op, from: &[PathBuf], to: Option<&Path>, steps: &mut Vec<Step>) -> Result<(), String> {
     if matches!(op, Op::Recycle | Op::DeleteForever) {
         let n = from.len();
         let why = if op == Op::Recycle { "Some of these paths are too long for the Recycle Bin.\n\n" } else { "" };
@@ -94,10 +95,10 @@ pub fn run(window: HWND, op: Op, from: &[PathBuf], to: Option<&Path>) -> Result<
             return Ok(());
         }
     }
-    work(op, from, to)
+    work(op, from, to, steps)
 }
 
-fn work(op: Op, from: &[PathBuf], to: Option<&Path>) -> Result<(), String> {
+fn work(op: Op, from: &[PathBuf], to: Option<&Path>, steps: &mut Vec<Step>) -> Result<(), String> {
     let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
     for p in from {
         let r = match (op, to) {
@@ -112,8 +113,9 @@ fn work(op: Op, from: &[PathBuf], to: Option<&Path>) -> Result<(), String> {
                     plain
                 };
                 if op == Op::Move {
-                    move_one(p, &target)
+                    move_one(p, &target).inspect(|_| steps.push(Step::Moved(p.clone(), target.clone())))
                 } else {
+                    steps.push(Step::Created(target.clone()));
                     copy_tree(p, &target).map_err(|e| e.to_string()).and_then(|n| match n {
                         0 => Ok(()),
                         n => Err(format!("{n} link(s) were left out of the copy.")),
@@ -146,16 +148,16 @@ mod tests {
         assert!(!needed(std::slice::from_ref(&to), None));
 
         let inside = |top: &Path| top.join(deep.strip_prefix(&from).unwrap()).join("file.txt");
-        work(Op::Copy, std::slice::from_ref(&from), Some(&to)).unwrap();
+        work(Op::Copy, std::slice::from_ref(&from), Some(&to), &mut Vec::new()).unwrap();
         assert_eq!(fs::read_to_string(inside(&to.join("from"))).unwrap(), "hello");
         // A second copy gets its own name instead of replacing the first.
-        work(Op::Copy, std::slice::from_ref(&from), Some(&to)).unwrap();
+        work(Op::Copy, std::slice::from_ref(&from), Some(&to), &mut Vec::new()).unwrap();
         assert!(inside(&to.join("from - Copy")).exists());
         // One long file on its own.
-        work(Op::Move, &[deep.join("file.txt")], Some(&to)).unwrap();
+        work(Op::Move, &[deep.join("file.txt")], Some(&to), &mut Vec::new()).unwrap();
         assert!(to.join("file.txt").exists() && !deep.join("file.txt").exists());
-        assert!(work(Op::Move, std::slice::from_ref(&from), Some(&deep)).is_err());
-        work(Op::DeleteForever, std::slice::from_ref(&from), None).unwrap();
+        assert!(work(Op::Move, std::slice::from_ref(&from), Some(&deep), &mut Vec::new()).is_err());
+        work(Op::DeleteForever, std::slice::from_ref(&from), None, &mut Vec::new()).unwrap();
         assert!(!from.exists());
         fs::remove_dir_all(&root).unwrap();
     }
